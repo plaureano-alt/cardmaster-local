@@ -149,6 +149,34 @@ func TestHealthyWhileRequestRemainsBlocked(t *testing.T) {
 	}
 }
 
+func TestHealthyDetectsUnexpectedListenerClose(t *testing.T) {
+	original := startLocal
+	startLocal = func(cfg localengine.Config) (*localengine.Server, error) {
+		cfg.UpstreamOrigin = "http://127.0.0.1:1"
+		cfg.UpstreamWS = "ws://127.0.0.1:1/ws"
+		return localengine.Start(cfg)
+	}
+	t.Cleanup(func() {
+		_ = Stop()
+		startLocal = original
+	})
+	if _, err := Start(t.TempDir(), true); err != nil {
+		t.Fatal(err)
+	}
+	if !Healthy() {
+		t.Fatal("running server reported unhealthy")
+	}
+	if err := server.CloseListenerForTest(); err != nil {
+		t.Fatal(err)
+	}
+	if server.Closed() {
+		t.Fatal("listener failure unexpectedly marked server closed")
+	}
+	if Healthy() {
+		t.Fatal("server with a closed listener reported healthy")
+	}
+}
+
 func TestStopRetriesAllDrainingServersAndClosesActive(t *testing.T) {
 	originalStart, originalClose := startLocal, closeLocal
 	startLocal = func(cfg localengine.Config) (*localengine.Server, error) {
@@ -211,7 +239,7 @@ func TestStopRetriesAllDrainingServersAndClosesActive(t *testing.T) {
 	}
 }
 
-func TestHealthyRequiresServingMatchingInstance(t *testing.T) {
+func TestHealthyRejectsClosedServerEvenIfPortIsReused(t *testing.T) {
 	original := startLocal
 	startLocal = func(cfg localengine.Config) (*localengine.Server, error) {
 		cfg.UpstreamOrigin = "http://127.0.0.1:1"

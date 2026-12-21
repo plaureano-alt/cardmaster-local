@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
+	"strconv"
 	"sync"
 	"time"
 
@@ -45,11 +47,18 @@ func Port() int {
 	return server.Port()
 }
 
-// Healthy reports the in-process lifecycle state without a network probe.
+// Healthy reports whether the server's loopback listener is reachable.
 func Healthy() bool {
 	mu.Lock()
 	defer mu.Unlock()
-	return server != nil && !server.Closed()
+	if server == nil || server.Closed() || server.Port() <= 0 {
+		return false
+	}
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(server.Port())), 500*time.Millisecond)
+	if err == nil {
+		_ = conn.Close()
+	}
+	return err == nil
 }
 
 func LANURLsJSON() string {
