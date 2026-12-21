@@ -8,6 +8,11 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.Binder
 import android.os.Build
 import android.os.Handler
@@ -50,11 +55,21 @@ class LocalEngineService : Service() {
     private val listeners = mutableSetOf<(EngineSnapshot) -> Unit>()
     private var stopStartId: Int? = null
     private var latestStartId = 0
-    private var destroyed = false
+    @Volatile private var destroyed = false
+    private lateinit var connectivity: ConnectivityManager
+    private var networkCallbackRegistered = false
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) = queueLanSync()
+        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) = queueLanSync()
+        override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) = queueLanSync()
+        override fun onLost(network: Network) = queueLanSync(network)
+    }
     private val lifecycle = EngineLifecycle(
         object : EngineBackend {
-            override fun start(): Int =
-                Androidbind.start(filesDir.resolve("cache").absolutePath, false).toInt()
+            override fun start(): Int {
+                syncLanAddresses()
+                return Androidbind.start(filesDir.resolve("cache").absolutePath, false).toInt()
+            }
             override fun port(): Int = Androidbind.port().toInt()
             override fun healthy(port: Int): Boolean =
                 Androidbind.port().toInt() == port && Androidbind.healthy()
@@ -68,6 +83,45 @@ class LocalEngineService : Service() {
     override fun onCreate() {
         super.onCreate()
         promote()
+        connectivity = getSystemService(ConnectivityManager::class.java)
+        val request = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
+            .addTransportType(NetworkCapabilities.TRANSPORT_BLUETOOTH)
+            .build()
+        connectivity.registerNetworkCallback(request, networkCallback)
+        networkCallbackRegistered = true
+        queueLanSync()
+    }
+
+    private fun queueLanSync(excluded: Network? = null) {
+        executor.execute {
+            if (!destroyed) {
+                try {
+                    syncLanAddresses(excluded)
+                } catch (failure: Exception) {
+                    Log.e("LocalEngineService", "LAN address update failed", failure)
+                }
+            }
+        }
+    }
+
+    private fun syncLanAddresses(excluded: Network? = null) {
+        val addresses = connectivity.allNetworks.asSequence()
+            .filter { it != excluded }
+            .filter { network ->
+                val caps = connectivity.getNetworkCapabilities(network) ?: return@filter false
+                LanAddresses.isAllowedTransport(
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI),
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET),
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_BLUETOOTH),
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+                )
+            }
+            .flatMap { connectivity.getLinkProperties(it)?.linkAddresses.orEmpty().asSequence() }
+            .map { it.address }
+            .toList()
+        Androidbind.updateLANAddresses(LanAddresses.formatCsv(LanAddresses.filterIpv4Addresses(addresses)))
     }
 
     private fun promote() {
@@ -108,6 +162,10 @@ class LocalEngineService : Service() {
 
     override fun onDestroy() {
         destroyed = true
+        if (networkCallbackRegistered) {
+            connectivity.unregisterNetworkCallback(networkCallback)
+            networkCallbackRegistered = false
+        }
         val status = lifecycle.snapshot().status
         if (status != EngineStatus.STOPPED && status != EngineStatus.STOPPING) lifecycle.stop()
         super.onDestroy()

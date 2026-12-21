@@ -31,6 +31,7 @@ type Config struct {
 	UpstreamOrigin  string
 	UpstreamWS      string
 	LANPollInterval time.Duration
+	LANAddresses    func() ([]string, error)
 	lanPollTicks    <-chan time.Time
 	lanListen       func(string, string) (net.Listener, error)
 }
@@ -69,7 +70,11 @@ type Server struct {
 }
 
 func Start(cfg Config) (*Server, error) {
-	return startWithLANIPs(cfg, candidateLANAddresses)
+	lookup := cfg.LANAddresses
+	if lookup == nil {
+		lookup = candidateLANAddresses
+	}
+	return startWithLANIPs(cfg, lookup)
 }
 
 func startWithLANIPs(cfg Config, lanIPsFn func() ([]string, error)) (*Server, error) {

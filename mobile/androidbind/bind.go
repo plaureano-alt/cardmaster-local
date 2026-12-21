@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -20,7 +21,44 @@ var (
 	draining   []*localengine.Server
 	startLocal = localengine.Start
 	closeLocal = (*localengine.Server).Close
+	lanMu      sync.Mutex
+	lanAddrs   []string
 )
+
+// UpdateLANAddresses supplies the Android network stack's current LAN addresses.
+func UpdateLANAddresses(csv string) {
+	var addresses []string
+	seen := make(map[string]bool)
+	for _, value := range strings.Split(csv, ",") {
+		value = strings.TrimSpace(value)
+		if strings.Contains(value, ":") {
+			continue
+		}
+		ip := net.ParseIP(value)
+		if ip == nil || ip.To4() == nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() {
+			continue
+		}
+		address := ip.To4().String()
+		if !seen[address] {
+			addresses = append(addresses, address)
+			seen[address] = true
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	lanMu.Lock()
+	lanAddrs = addresses
+	lanMu.Unlock()
+	if server != nil {
+		server.RefreshLAN()
+	}
+}
+
+func currentLANAddresses() ([]string, error) {
+	lanMu.Lock()
+	defer lanMu.Unlock()
+	return append([]string(nil), lanAddrs...), nil
+}
 
 func Start(cacheDir string, localhostOnly bool) (int, error) {
 	mu.Lock()
@@ -32,6 +70,7 @@ func Start(cacheDir string, localhostOnly bool) (int, error) {
 		Addr:          ":0",
 		CacheDir:      cacheDir,
 		LocalhostOnly: localhostOnly,
+		LANAddresses:  currentLANAddresses,
 	})
 	if err != nil {
 		return 0, err

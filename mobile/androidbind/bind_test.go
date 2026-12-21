@@ -3,16 +3,104 @@ package androidbind
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
+	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"cardmaster-local/localengine"
 )
+
+func TestUpdateLANAddressesFeedsRunningServer(t *testing.T) {
+	// UDP connect selects a local address without enumerating interfaces or sending traffic.
+	conn, err := net.Dial("udp4", "192.0.2.1:9")
+	if err != nil {
+		t.Skipf("no local route for listener integration: %v", err)
+	}
+	host := conn.LocalAddr().(*net.UDPAddr).IP.String()
+	_ = conn.Close()
+	if ip := net.ParseIP(host); ip == nil || ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() {
+		t.Skipf("no usable local IPv4 listener address: %s", host)
+	}
+	original := startLocal
+	var seenMu sync.Mutex
+	var seen []string
+	startLocal = func(cfg localengine.Config) (*localengine.Server, error) {
+		if cfg.LANAddresses == nil {
+			t.Fatal("Android must supply addresses instead of enumerating interfaces")
+		}
+		lookup := cfg.LANAddresses
+		cfg.LANAddresses = func() ([]string, error) {
+			addrs, err := lookup()
+			seenMu.Lock()
+			seen = append([]string(nil), addrs...)
+			seenMu.Unlock()
+			// Translate the selected Android test address to this host's bindable IP.
+			if len(addrs) == 2 && addrs[0] == "192.168.1.42" {
+				return []string{host}, err
+			}
+			return nil, err
+		}
+		cfg.UpstreamOrigin = "http://127.0.0.1:1"
+		cfg.UpstreamWS = "ws://127.0.0.1:1/ws"
+		return localengine.Start(cfg)
+	}
+	t.Cleanup(func() {
+		_ = Stop()
+		UpdateLANAddresses("")
+		startLocal = original
+	})
+	UpdateLANAddresses("10.0.2.15")
+	port, err := Start(t.TempDir(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seenMu.Lock()
+	initial := append([]string(nil), seen...)
+	seenMu.Unlock()
+	if !reflect.DeepEqual(initial, []string{"10.0.2.15"}) || LANURLsJSON() != "[]" {
+		t.Fatalf("initial addresses = %v, URLs = %s", initial, LANURLsJSON())
+	}
+	UpdateLANAddresses("192.168.1.42,10.0.2.15")
+	seenMu.Lock()
+	updated := append([]string(nil), seen...)
+	seenMu.Unlock()
+	if !reflect.DeepEqual(updated, []string{"192.168.1.42", "10.0.2.15"}) {
+		t.Fatalf("updated addresses = %v", updated)
+	}
+	var urls []string
+	if err := json.Unmarshal([]byte(LANURLsJSON()), &urls); err != nil {
+		t.Fatal(err)
+	}
+	want := fmt.Sprintf("http://%s:%d", host, port)
+	if !reflect.DeepEqual(urls, []string{want}) {
+		t.Fatalf("updated URLs = %v, want %s", urls, want)
+	}
+	UpdateLANAddresses("")
+	if got := LANURLsJSON(); got != "[]" {
+		t.Fatalf("removed addresses still advertised: %s", got)
+	}
+}
+
+func TestUpdateLANAddressesFiltersInvalidIPv4AndReturnsCopy(t *testing.T) {
+	UpdateLANAddresses("10.0.2.15, 192.168.1.42,10.0.2.15,::1,::ffff:192.168.1.5,127.0.0.1,169.254.1.2,invalid")
+	t.Cleanup(func() { UpdateLANAddresses("") })
+	got, err := currentLANAddresses()
+	if err != nil || !reflect.DeepEqual(got, []string{"10.0.2.15", "192.168.1.42"}) {
+		t.Fatalf("addresses = %v, error = %v", got, err)
+	}
+	got[0] = "1.2.3.4"
+	again, _ := currentLANAddresses()
+	if again[0] != "10.0.2.15" {
+		t.Fatalf("caller mutated shared addresses: %v", again)
+	}
+}
 
 func TestStartStopPortAndLANURLsJSON(t *testing.T) {
 	original := startLocal

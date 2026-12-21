@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -493,6 +494,65 @@ type advertisedListener struct {
 }
 
 func (l *advertisedListener) Addr() net.Addr { return l.address }
+
+func TestRefreshLANUsesCustomAddressesImmediately(t *testing.T) {
+	var addressesMu sync.Mutex
+	addresses := []string{"10.0.2.15"}
+	denied := false
+	cfg := Config{
+		Addr: ":0", CacheDir: t.TempDir(), lanPollTicks: make(chan time.Time),
+		UpstreamOrigin: "http://127.0.0.1:1", UpstreamWS: "ws://127.0.0.1:1/ws",
+		LANAddresses: func() ([]string, error) {
+			addressesMu.Lock()
+			defer addressesMu.Unlock()
+			if denied {
+				return nil, os.ErrPermission
+			}
+			return append([]string(nil), addresses...), nil
+		},
+		lanListen: func(network, target string) (net.Listener, error) {
+			host, port, err := net.SplitHostPort(target)
+			if err != nil {
+				return nil, err
+			}
+			ln, err := listenExclusive("tcp4", "127.0.0.1:0")
+			if err != nil {
+				return nil, err
+			}
+			p, _ := strconv.Atoi(port)
+			return &advertisedListener{Listener: ln, address: &net.TCPAddr{IP: net.ParseIP(host), Port: p}}, nil
+		},
+	}
+	s, err := Start(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close(context.Background()) })
+	want := fmt.Sprintf("http://10.0.2.15:%d", s.Port())
+	if got := s.LANURLs(); len(got) != 1 || got[0] != want {
+		t.Fatalf("initial URLs = %v, want %s", got, want)
+	}
+	addressesMu.Lock()
+	denied = true
+	addressesMu.Unlock()
+	s.RefreshLAN()
+	addressesMu.Lock()
+	denied = false
+	addresses = []string{"192.168.1.42"}
+	addressesMu.Unlock()
+	s.RefreshLAN()
+	s.lanMu.Lock()
+	_, old := s.lanListeners["10.0.2.15"]
+	_, updated := s.lanListeners["192.168.1.42"]
+	s.lanMu.Unlock()
+	if old || !updated {
+		t.Fatalf("RefreshLAN did not reconcile listeners immediately: old=%t updated=%t", old, updated)
+	}
+	want = fmt.Sprintf("http://192.168.1.42:%d", s.Port())
+	if got := s.LANURLs(); len(got) != 1 || got[0] != want {
+		t.Fatalf("updated URLs = %v, want %s", got, want)
+	}
+}
 
 func TestStartRecoversFromInitialLANDiscoveryFailure(t *testing.T) {
 	address := "192.0.2.24"
