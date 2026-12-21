@@ -43,12 +43,18 @@ func (s *Server) serveWS(w http.ResponseWriter, r *http.Request) {
 	s.sockets[c] = true
 	s.mu.Unlock()
 	state := &connection{conn: c}
+	done := make(chan struct{})
 	defer func() {
+		close(done)
 		if state.watching != nil {
 			state.watching.RemoveObserver(c)
 		}
 		if state.room != nil && state.seat != nil {
-			state.room.DetachConnection(state.seat, c)
+			state.room.LockLobby()
+			if s.activeSession(state.room) != nil {
+				state.room.DetachConnection(state.seat, c)
+			}
+			state.room.UnlockLobby()
 		}
 		_ = c.Close()
 		s.mu.Lock()
@@ -68,8 +74,9 @@ func (s *Server) serveWS(w http.ResponseWriter, r *http.Request) {
 			}
 			continue
 		}
-		if _, ok := msg.(*protocol.ReqLeaderboard); ok {
-			s.dispatch(state, msg)
+		if request, ok := msg.(*protocol.ReqLeaderboard); ok {
+			game := request.Game
+			s.launch(func() { s.replyLeaderboard(c, game, done) })
 			continue
 		}
 		if state.room != nil && state.seat != nil {
@@ -103,6 +110,52 @@ func failErr(c *ws.Conn, err error) {
 
 func knownGame(game string) bool { return game == "king" || game == "sueca" || game == "bridge" }
 
+func (s *Server) replyLeaderboard(conn *ws.Conn, game string, done <-chan struct{}) {
+	select {
+	case <-done:
+		return
+	case <-s.ctx.Done():
+		return
+	default:
+	}
+	if game == "" {
+		game = "king"
+	}
+	if !knownGame(game) {
+		fail(conn, protocol.ErrCodeUnknownType)
+		return
+	}
+	call := s.startTopRefresh(game)
+	timer := time.NewTimer(3 * time.Second)
+	defer timer.Stop()
+	var fresh *protocol.Leaderboard
+	select {
+	case <-call.done:
+		if call.err == nil {
+			fresh = &call.board
+		}
+	case <-timer.C:
+	case <-done:
+		return
+	case <-s.ctx.Done():
+		return
+	}
+	s.cacheMu.RLock()
+	board := s.cache.Top10[game]
+	s.cacheMu.RUnlock()
+	if fresh != nil {
+		board = *fresh
+	}
+	board.Rows = append([]protocol.LeaderboardEntry{}, board.Rows...)
+	board.Game = game
+	select {
+	case <-done:
+	case <-s.ctx.Done():
+	default:
+		send(conn, board)
+	}
+}
+
 func (s *Server) session(code string) *live.Session {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -110,10 +163,36 @@ func (s *Server) session(code string) *live.Session {
 }
 
 func (s *Server) retireRoom(code string) {
-	_ = s.hub.Delete(code)
+	room, err := s.hub.Room(code)
+	if err == nil {
+		room.LockLobby()
+		defer room.UnlockLobby()
+		s.retireRoomLocked(room)
+		return
+	}
 	s.mu.Lock()
 	delete(s.sessions, code)
 	s.mu.Unlock()
+}
+
+func (s *Server) retireRoomLocked(room *hub.Room) {
+	_ = s.hub.Delete(room.Code)
+	s.mu.Lock()
+	delete(s.sessions, room.Code)
+	s.mu.Unlock()
+}
+
+// The caller holds the room's lobby fence through the subsequent operation.
+func (s *Server) activeSession(room *hub.Room) *live.Session {
+	current, err := s.hub.Room(room.Code)
+	if err != nil || current != room {
+		return nil
+	}
+	sess := s.session(room.Code)
+	if sess == nil || sess.Room() != room {
+		return nil
+	}
+	return sess
 }
 
 // The caller holds the lobby fence, so a new occupation cannot race retirement.
@@ -123,7 +202,7 @@ func (s *Server) retireIfUnowned(room *hub.Room) {
 			return
 		}
 	}
-	s.retireRoom(room.Code)
+	s.retireRoomLocked(room)
 }
 
 func (s *Server) OnRoomEvent(code, eventType string, payload any) {
@@ -158,36 +237,6 @@ func (s *Server) OnRoomEvent(code, eventType string, payload any) {
 
 func (s *Server) dispatch(c *connection, msg any) {
 	switch m := msg.(type) {
-	case *protocol.ReqLeaderboard:
-		game := m.Game
-		if game == "" {
-			game = "king"
-		}
-		if !knownGame(game) {
-			fail(c.conn, protocol.ErrCodeUnknownType)
-			return
-		}
-		call := s.startTopRefresh(game)
-		timer := time.NewTimer(3 * time.Second)
-		var fresh *protocol.Leaderboard
-		select {
-		case <-call.done:
-			if call.err == nil {
-				fresh = &call.board
-			}
-		case <-timer.C:
-		case <-s.ctx.Done():
-		}
-		timer.Stop()
-		s.cacheMu.RLock()
-		board := s.cache.Top10[game]
-		s.cacheMu.RUnlock()
-		if fresh != nil {
-			board = *fresh
-		}
-		board.Rows = append([]protocol.LeaderboardEntry{}, board.Rows...)
-		board.Game = game
-		send(c.conn, board)
 	case *protocol.RoomList:
 		rows := []protocol.RoomSummary{}
 		cursors := []string{}
@@ -255,6 +304,11 @@ func (s *Server) dispatch(c *connection, msg any) {
 		sess := live.NewWithSource(room, rand.NewSource(time.Now().UnixNano()))
 		sess.DelegateRescueDrive()
 		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			s.retireRoom(room.Code)
+			return
+		}
 		s.sessions[room.Code] = sess
 		s.mu.Unlock()
 		if !s.bind(c, room, sess, m.Nick) {
@@ -281,17 +335,7 @@ func (s *Server) dispatch(c *connection, msg any) {
 			failErr(c.conn, err)
 			return
 		}
-		seat, err := room.Resume(m.Token, c.conn)
-		if err != nil {
-			failErr(c.conn, err)
-			return
-		}
-		c.room, c.seat, c.taken = room, seat, true
-		if sess := s.session(room.Code); sess != nil {
-			_ = sess.ClaimSeat(seat.Index)
-			_ = sess.SendStates()
-			_ = sess.ReplayEndgame(seat.Index)
-		}
+		s.resume(c, room, m.Token)
 	case *protocol.Observe:
 		if c.taken || c.watching != nil {
 			fail(c.conn, protocol.ErrCodeAlreadyInRoom)
@@ -302,18 +346,7 @@ func (s *Server) dispatch(c *connection, msg any) {
 			failErr(c.conn, err)
 			return
 		}
-		sess := s.session(room.Code)
-		if sess == nil {
-			fail(c.conn, protocol.ErrCodeIllegal)
-			return
-		}
-		_ = room.PublishRoom(func(info protocol.Room) error {
-			sess.AddObserver(c.conn)
-			c.watching = sess
-			info.Names = sess.Names()
-			send(c.conn, info)
-			return nil
-		})
+		s.observe(c, room)
 	default:
 		s.dispatchBound(c, msg)
 	}
@@ -321,11 +354,15 @@ func (s *Server) dispatch(c *connection, msg any) {
 
 func (s *Server) bind(c *connection, room *hub.Room, sess *live.Session, nick string) bool {
 	if sess == nil {
-		fail(c.conn, protocol.ErrCodeIllegal)
+		failErr(c.conn, hub.ErrNoRoom)
 		return false
 	}
 	room.LockLobby()
 	defer room.UnlockLobby()
+	if s.activeSession(room) != sess {
+		failErr(c.conn, hub.ErrNoRoom)
+		return false
+	}
 	seat, _, err := room.Join(live.Seats, c.conn)
 	if err != nil {
 		failErr(c.conn, err)
@@ -336,6 +373,42 @@ func (s *Server) bind(c *connection, room *hub.Room, sess *live.Session, nick st
 	_, _ = sess.SetNick(seat.Index, nick)
 	_ = room.SendToSeat(seat.Index, sess.StateFor(seat.Index))
 	return true
+}
+
+func (s *Server) resume(c *connection, room *hub.Room, token string) {
+	room.LockLobby()
+	defer room.UnlockLobby()
+	sess := s.activeSession(room)
+	if sess == nil {
+		failErr(c.conn, hub.ErrNoRoom)
+		return
+	}
+	seat, err := room.Resume(token, c.conn)
+	if err != nil {
+		failErr(c.conn, err)
+		return
+	}
+	c.room, c.seat, c.taken = room, seat, true
+	_ = sess.ClaimSeat(seat.Index)
+	_ = sess.SendStates()
+	_ = sess.ReplayEndgame(seat.Index)
+}
+
+func (s *Server) observe(c *connection, room *hub.Room) {
+	room.LockLobby()
+	defer room.UnlockLobby()
+	sess := s.activeSession(room)
+	if sess == nil {
+		failErr(c.conn, hub.ErrNoRoom)
+		return
+	}
+	_ = room.PublishRoom(func(info protocol.Room) error {
+		sess.AddObserver(c.conn)
+		c.watching = sess
+		info.Names = sess.Names()
+		send(c.conn, info)
+		return nil
+	})
 }
 
 func (s *Server) dispatchBound(c *connection, msg any) {
@@ -407,7 +480,7 @@ func (s *Server) dispatchBound(c *connection, msg any) {
 	case *protocol.RematchAnswer:
 		err = sess.HandleRematch(seat, m.Accept)
 		if err == nil && sess.GameClosed() {
-			s.retireRoom(c.room.Code)
+			s.retireRoomLocked(c.room)
 		} else if err == nil {
 			s.launch(func() { s.drive(sess) })
 		}

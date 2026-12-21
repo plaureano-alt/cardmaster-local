@@ -178,7 +178,7 @@ func (s *Server) home(w http.ResponseWriter, r *http.Request) {
 	s.cacheMu.RUnlock()
 	if empty {
 		if done := s.startHomeRefresh(true); done != nil {
-			timer := time.NewTimer(1500 * time.Millisecond)
+			timer := time.NewTimer(3 * time.Second)
 			select {
 			case <-done:
 			case <-timer.C:

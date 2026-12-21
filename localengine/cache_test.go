@@ -294,8 +294,8 @@ func TestStartupRemovesStaleTemps(t *testing.T) {
 	}
 	paths := []string{
 		filepath.Join(dir, "cache.json.tmp-old"),
-		filepath.Join(dir, ".cache-1234"),
-		filepath.Join(assets, "thumbnail.tmp-old"),
+		filepath.Join(dir, "cache.json.tmp-1234"),
+		filepath.Join(assets, "cm-asset-tmp-old"),
 	}
 	for _, path := range paths {
 		if err := os.WriteFile(path, []byte("stale"), 0600); err != nil {
@@ -476,7 +476,7 @@ func TestStartupDoesNotCleanActiveTemp(t *testing.T) {
 	}
 	var once sync.Once
 	defer once.Do(unlock)
-	path := filepath.Join(dir, ".cache.tmp-active")
+	path := filepath.Join(dir, "cache.json.tmp-active")
 	if err := os.WriteFile(path, []byte("active"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -494,5 +494,34 @@ func TestStartupDoesNotCleanActiveTemp(t *testing.T) {
 	startTestServer(t, Config{CacheDir: dir})
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("stale temp remained: %v", err)
+	}
+}
+
+func TestStartupPreservesUnrelatedTemps(t *testing.T) {
+	dir := t.TempDir()
+	assets := filepath.Join(dir, "assets")
+	if err := os.Mkdir(assets, 0700); err != nil {
+		t.Fatal(err)
+	}
+	paths := []string{
+		filepath.Join(dir, "notes.tmp"),
+		filepath.Join(dir, ".cache-other"),
+		filepath.Join(dir, ".cache-1234"),
+		filepath.Join(dir, ".cache.tmp-1234"),
+		filepath.Join(dir, ".cache.tmp-other"),
+		filepath.Join(assets, "notes.tmp"),
+		filepath.Join(assets, ".cache-other"),
+	}
+	for _, path := range paths {
+		if err := os.WriteFile(path, []byte("preserve"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	startTestServer(t, Config{CacheDir: dir})
+	for _, path := range paths {
+		data, err := os.ReadFile(path)
+		if err != nil || string(data) != "preserve" {
+			t.Errorf("unrelated file changed: %s (%v)", path, err)
+		}
 	}
 }

@@ -414,8 +414,144 @@ func TestFirstHomeWaitsForOnlineRefreshAndFallsBackOffline(t *testing.T) {
 	}
 	body, err = io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if err != nil || time.Since(start) > 2500*time.Millisecond || !strings.Contains(string(body), `"local_mode":true`) {
+	if err != nil || time.Since(start) > 3500*time.Millisecond || !strings.Contains(string(body), `"local_mode":true`) {
 		t.Fatalf("timed-out home: %s (%v, %v)", body, err, time.Since(start))
+	}
+}
+
+func TestFirstHomeWaitsForSlowOnlineLanguages(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(1800 * time.Millisecond)
+		_ = json.NewEncoder(w).Encode(map[string]any{"manuals": []map[string]string{{"title": "slow online"}}})
+	}))
+	defer upstream.Close()
+	s := startTestServer(t, Config{UpstreamOrigin: upstream.URL})
+	start := time.Now()
+	resp, err := http.Get(urlFor(s, "/api/home?lang=en"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil || !strings.Contains(string(data), "slow online") || time.Since(start) > 3500*time.Millisecond {
+		t.Fatalf("slow first home: %s (%v, %v)", data, err, time.Since(start))
+	}
+}
+
+func TestRefreshPrunesCrashAssetsBeforeStaging(t *testing.T) {
+	dir := t.TempDir()
+	assetDir := filepath.Join(dir, "assets")
+	if err := os.Mkdir(assetDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	oldName := strings.Repeat("a", 64) + ".jpg"
+	orphan := filepath.Join(assetDir, strings.Repeat("b", 64)+".jpg")
+	var oldImage bytes.Buffer
+	if err := jpeg.Encode(&oldImage, image.NewRGBA(image.Rect(0, 0, 2, 2)), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(assetDir, oldName), oldImage.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	unrelated := filepath.Join(assetDir, "notes.tmp")
+	if err := os.WriteFile(unrelated, []byte("preserve"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Create(orphan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(1800000); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	source := "/magazine-asset/" + strings.Repeat("c", 64) + ".png"
+	old := map[string]any{
+		"home_en":   map[string]any{"title": "old", "image": "/magazine-asset/" + oldName},
+		"home_pt":   map[string]any{},
+		"top10":     map[string]any{},
+		"asset_map": map[string]string{source: "/magazine-asset/" + oldName},
+	}
+	data, _ := json.Marshal(old)
+	if err := os.WriteFile(filepath.Join(dir, "cache.json"), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/home" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"title": "fresh", "padding": strings.Repeat("x", 200000), "image": source})
+			return
+		}
+		img := image.NewRGBA(image.Rect(0, 0, 40, 40))
+		img.Set(2, 2, color.RGBA{R: 255, A: 255})
+		_ = png.Encode(w, img)
+	}))
+	defer upstream.Close()
+	s := startTestServer(t, Config{CacheDir: dir, UpstreamOrigin: upstream.URL})
+	s.refreshHome()
+	raw, err := os.ReadFile(filepath.Join(dir, "cache.json"))
+	if err != nil || !strings.Contains(string(raw), `"fresh"`) {
+		t.Fatalf("refresh did not use recovered space: %v", err)
+	}
+	var saved cacheData
+	if err := json.Unmarshal(raw, &saved); err != nil {
+		t.Fatal(err)
+	}
+	var home map[string]any
+	if err := json.Unmarshal(saved.HomeEN, &home); err != nil {
+		t.Fatal(err)
+	}
+	newImage, ok := home["image"].(string)
+	if !ok || newImage == "" {
+		t.Fatalf("missing refreshed thumbnail: %v", home["image"])
+	}
+	if _, err := os.Stat(filepath.Join(assetDir, filepath.Base(newImage))); err != nil {
+		t.Fatalf("refreshed asset missing: %v", err)
+	}
+	if _, err := os.Stat(orphan); !os.IsNotExist(err) {
+		t.Fatalf("crash asset retained: %v", err)
+	}
+	if data, err := os.ReadFile(unrelated); err != nil || string(data) != "preserve" {
+		t.Fatalf("unrelated file changed during refresh: %v", err)
+	}
+	var total int64
+	if err := filepath.Walk(dir, func(_ string, info os.FileInfo, err error) error {
+		if err == nil && !info.IsDir() {
+			total += info.Size()
+		}
+		return err
+	}); err != nil || total >= cacheLimit {
+		t.Fatalf("cache size %d: %v", total, err)
+	}
+}
+
+func TestPruneKeepsEveryCommittedReference(t *testing.T) {
+	dir := t.TempDir()
+	assetDir := filepath.Join(dir, "assets")
+	if err := os.Mkdir(assetDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	name := strings.Repeat("d", 64) + ".jpg"
+	if err := os.WriteFile(filepath.Join(assetDir, name), []byte("referenced"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	old := `{"home_en":{"padding":"` + strings.Repeat("x", 1800000) + `"},"home_pt":{},"top10":{},"extra":{"image":"/magazine-asset/` + name + `"}}`
+	if err := os.WriteFile(filepath.Join(dir, "cache.json"), []byte(old), 0600); err != nil {
+		t.Fatal(err)
+	}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"padding": strings.Repeat("y", 800000)})
+	}))
+	defer upstream.Close()
+	s := startTestServer(t, Config{CacheDir: dir, UpstreamOrigin: upstream.URL})
+	s.refreshHome()
+	if _, err := os.Stat(filepath.Join(assetDir, name)); err != nil {
+		t.Fatalf("still-committed reference was removed: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "cache.json"))
+	if err != nil || string(data) != old {
+		t.Fatal("uncommittable refresh changed committed cache")
 	}
 }
 

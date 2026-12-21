@@ -2,6 +2,7 @@ package localengine
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -39,14 +40,34 @@ func (s *Server) refreshHome() {
 	s.refresh.Lock()
 	defer s.refresh.Unlock()
 	homes := make([]any, 2)
+	ctx, cancel := context.WithTimeout(s.ctx, 3*time.Second)
+	defer cancel()
+	type homeResult struct {
+		index int
+		data  []byte
+		err   error
+	}
+	results := make(chan homeResult, len(homes))
 	for i, lang := range []string{"en", "pt"} {
-		data, err := s.fetch("/api/home?lang="+lang, 1024*1024)
-		if err != nil || json.Unmarshal(data, &homes[i]) != nil {
-			return
+		go func(index int, language string) {
+			data, err := s.fetchWithContext(ctx, "/api/home?lang="+language, 1024*1024)
+			results <- homeResult{index, data, err}
+		}(i, lang)
+	}
+	failed := false
+	for range homes {
+		result := <-results
+		if result.err != nil || json.Unmarshal(result.data, &homes[result.index]) != nil {
+			failed = true
+			cancel()
+		} else if _, ok := homes[result.index].(map[string]any); !ok {
+			failed = true
+			cancel()
 		}
-		if _, ok := homes[i].(map[string]any); !ok {
-			return
-		}
+	}
+	cancel()
+	if failed {
+		return
 	}
 	prior := map[string]string{}
 	s.cacheMu.RLock()
@@ -107,6 +128,22 @@ func (s *Server) refreshHome() {
 		s.cache.Top10 = mergeBoards(s.cache.Top10, disk.Top10)
 		return
 	}
+	committedRefs := map[string]bool{}
+	committedRaw, exists, err := readCacheBytes(s.cfg.CacheDir)
+	if err != nil {
+		return
+	}
+	if exists {
+		var document any
+		if json.Unmarshal(committedRaw, &document) != nil {
+			return
+		}
+		collectAssetRefs(document, committedRefs)
+	}
+	assetDir := filepath.Join(s.cfg.CacheDir, "assets")
+	if err := pruneUnreferencedAssets(assetDir, committedRefs); err != nil {
+		return
+	}
 	memoryBoards := mergeBoards(s.cache.Top10, disk.Top10)
 	next := s.cache
 	next.Top10 = mergeBoards(disk.Top10, s.cache.Top10)
@@ -123,7 +160,6 @@ func (s *Server) refreshHome() {
 		raw, _ := json.Marshal(next)
 		return raw
 	}
-	assetDir := filepath.Join(s.cfg.CacheDir, "assets")
 	used, err := cacheDiskUsage(s.cfg.CacheDir)
 	if err != nil {
 		return
@@ -193,16 +229,31 @@ func (s *Server) refreshHome() {
 	s.cache.Top10 = memoryBoards
 	committed = true
 	referenced := map[string]bool{}
-	for _, home := range homes {
-		collectAssetRefs(home, referenced)
+	var document any
+	if json.Unmarshal(raw, &document) == nil {
+		collectAssetRefs(document, referenced)
+		_ = pruneUnreferencedAssets(assetDir, referenced)
 	}
-	entries, err := os.ReadDir(assetDir)
+}
+
+func pruneUnreferencedAssets(dir string, referenced map[string]bool) error {
+	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return
+		return err
 	}
 	for _, ent := range entries {
-		if !ent.IsDir() && !referenced[ent.Name()] {
-			_ = os.Remove(filepath.Join(assetDir, ent.Name()))
+		if referenced[ent.Name()] || !isCacheAsset(ent.Name()) {
+			continue
+		}
+		info, err := ent.Info()
+		if err != nil {
+			return err
+		}
+		if info.Mode().IsRegular() {
+			if err := os.Remove(filepath.Join(dir, ent.Name())); err != nil {
+				return err
+			}
 		}
 	}
+	return nil
 }

@@ -2,6 +2,7 @@ package localengine
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -115,7 +116,7 @@ func (s *Server) loadCache() error {
 		if total < cacheLimit {
 			break
 		}
-		if !referenced[file.name] {
+		if !referenced[file.name] && isCacheAsset(file.name) {
 			remove = append(remove, file)
 			total -= file.size
 		}
@@ -131,6 +132,15 @@ func (s *Server) loadCache() error {
 	return nil
 }
 
+func isCacheAsset(name string) bool {
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".jpg", ".jpeg", ".png", ".webp", ".svg":
+		return true
+	default:
+		return false
+	}
+}
+
 func cleanTemps(dir string) error {
 	for _, parent := range []string{dir, filepath.Join(dir, "assets")} {
 		entries, err := os.ReadDir(parent)
@@ -139,7 +149,9 @@ func cleanTemps(dir string) error {
 		}
 		for _, entry := range entries {
 			name := entry.Name()
-			if !strings.Contains(name, ".tmp") && !strings.HasPrefix(name, ".cache-") {
+			owned := parent == dir && strings.HasPrefix(name, "cache.json.tmp-")
+			owned = owned || parent != dir && strings.HasPrefix(name, "cm-asset-tmp-")
+			if !owned {
 				continue
 			}
 			info, err := entry.Info()
@@ -177,34 +189,42 @@ func collectAssetRefs(value any, referenced map[string]bool) {
 
 func readCacheFile(dir string) (cacheData, bool, error) {
 	var result cacheData
-	path := filepath.Join(dir, "cache.json")
-	before, err := os.Lstat(path)
-	if os.IsNotExist(err) {
-		return result, false, nil
-	}
-	if err != nil {
-		return result, false, err
-	}
-	if !before.Mode().IsRegular() || before.Size() >= cacheLimit {
-		return result, false, fmt.Errorf("invalid cache file")
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return result, false, err
-	}
-	defer f.Close()
-	after, err := f.Stat()
-	if err != nil || !after.Mode().IsRegular() || !os.SameFile(before, after) {
-		return result, false, fmt.Errorf("invalid cache file")
-	}
-	data, err := io.ReadAll(io.LimitReader(f, cacheLimit))
-	if err != nil || len(data) >= cacheLimit {
-		return result, false, fmt.Errorf("invalid cache data")
+	data, exists, err := readCacheBytes(dir)
+	if err != nil || !exists {
+		return result, exists, err
 	}
 	if err := json.Unmarshal(data, &result); err != nil {
 		return result, false, err
 	}
 	return result, true, nil
+}
+
+func readCacheBytes(dir string) ([]byte, bool, error) {
+	path := filepath.Join(dir, "cache.json")
+	before, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	if !before.Mode().IsRegular() || before.Size() >= cacheLimit {
+		return nil, false, fmt.Errorf("invalid cache file")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, false, err
+	}
+	defer f.Close()
+	after, err := f.Stat()
+	if err != nil || !after.Mode().IsRegular() || !os.SameFile(before, after) {
+		return nil, false, fmt.Errorf("invalid cache file")
+	}
+	data, err := io.ReadAll(io.LimitReader(f, cacheLimit))
+	if err != nil || len(data) >= cacheLimit {
+		return nil, false, fmt.Errorf("invalid cache data")
+	}
+	return data, true, nil
 }
 
 func homeVersion(c cacheData) []byte {
@@ -272,9 +292,12 @@ func cacheDiskUsage(dir string) (int64, error) {
 }
 
 func atomicWriteLocked(path string, data []byte) error {
-	dir := filepath.Dir(path)
-	if filepath.Base(dir) == "assets" {
-		dir = filepath.Dir(dir)
+	stageDir := filepath.Dir(path)
+	dir := stageDir
+	prefix := "cache.json.tmp-"
+	if filepath.Base(stageDir) == "assets" {
+		dir = filepath.Dir(stageDir)
+		prefix = "cm-asset-tmp-"
 	}
 	used, err := cacheDiskUsage(dir)
 	if err != nil {
@@ -283,7 +306,7 @@ func atomicWriteLocked(path string, data []byte) error {
 	if used+int64(len(data)) >= cacheLimit {
 		return fmt.Errorf("cache budget exhausted")
 	}
-	f, err := os.CreateTemp(dir, ".cache.tmp-*")
+	f, err := os.CreateTemp(stageDir, prefix+"*")
 	if err != nil {
 		return err
 	}
@@ -339,7 +362,11 @@ func thumbnail(raw []byte) ([]byte, error) {
 }
 
 func (s *Server) fetch(path string, limit int64) ([]byte, error) {
-	req, err := http.NewRequestWithContext(s.ctx, http.MethodGet, strings.TrimRight(s.cfg.UpstreamOrigin, "/")+path, nil)
+	return s.fetchWithContext(s.ctx, path, limit)
+}
+
+func (s *Server) fetchWithContext(ctx context.Context, path string, limit int64) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(s.cfg.UpstreamOrigin, "/")+path, nil)
 	if err != nil {
 		return nil, err
 	}

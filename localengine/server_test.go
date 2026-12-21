@@ -7,11 +7,14 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	web "cardmaster-local"
+	"cardmaster-local/server/protocol"
 	"cardmaster-local/server/ws"
 )
 
@@ -416,4 +419,239 @@ func TestFailedCreationDoesNotLeaveSession(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("failed creation retained a room or session")
+}
+
+func TestLeaderboardRefreshDoesNotBlockLobbyCommands(t *testing.T) {
+	arrived := make(chan string, 3)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := ws.Upgrade(w, r)
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		_, raw, err := c.ReadMessage()
+		if err != nil {
+			return
+		}
+		msg, err := protocol.Decode(raw)
+		if err != nil {
+			return
+		}
+		req, ok := msg.(*protocol.ReqLeaderboard)
+		if !ok {
+			return
+		}
+		arrived <- req.Game
+		select {
+		case <-time.After(2 * time.Second):
+		case <-release:
+		}
+		raw, _ = protocol.Encode(protocol.Leaderboard{Game: req.Game, Rows: []protocol.LeaderboardEntry{}})
+		_ = c.WriteText(raw)
+	}))
+	defer upstream.Close()
+	defer releaseOnce.Do(func() { close(release) })
+	s := startTestServer(t, Config{UpstreamWS: "ws" + strings.TrimPrefix(upstream.URL, "http")})
+	for {
+		select {
+		case game := <-arrived:
+			if game == "king" {
+				goto ready
+			}
+		case <-time.After(time.Second):
+			t.Fatal("upstream refresh did not start")
+		}
+	}
+ready:
+	c := dialTest(t, s)
+	sendTest(t, c, `{"v":0,"t":"room_create","game":"king"}`)
+	readUntil(t, c, "seat_assigned")
+	readUntil(t, c, "room")
+	start := time.Now()
+	sendTest(t, c, `{"v":0,"t":"req_leaderboard","game":"king"}`)
+	sendTest(t, c, `{"v":0,"t":"room_rename","name":"responsive"}`)
+	for {
+		room := readUntil(t, c, "room")
+		if room["name"] == "responsive" {
+			break
+		}
+	}
+	if elapsed := time.Since(start); elapsed >= 200*time.Millisecond {
+		t.Fatalf("lobby command waited for ranking: %v", elapsed)
+	}
+	releaseOnce.Do(func() { close(release) })
+	readUntil(t, c, "leaderboard")
+}
+
+func TestCapturedRoomCannotBeJoinedAfterRetirement(t *testing.T) {
+	s := startTestServer(t, Config{})
+	host := dialTest(t, s)
+	sendTest(t, host, `{"v":0,"t":"room_create","game":"king"}`)
+	assignment := readUntil(t, host, "seat_assigned")
+	token := assignment["token"].(string)
+	code := readUntil(t, host, "room")["code"].(string)
+	room, err := s.hub.Room(code)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess := s.session(code)
+	_ = host.Close()
+	deadline := time.Now().Add(time.Second)
+	for room.SeatState(0) != "disconnected" && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if room.SeatState(0) != "disconnected" {
+		t.Fatal("host did not detach")
+	}
+	accepted := make(chan *ws.Conn, 1)
+	release := make(chan struct{})
+	socketServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := ws.Upgrade(w, r)
+		if err != nil {
+			return
+		}
+		accepted <- conn
+		<-release
+		_ = conn.Close()
+	}))
+	defer socketServer.Close()
+	defer close(release)
+	client, err := ws.Dial("ws" + strings.TrimPrefix(socketServer.URL, "http"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	conn := <-accepted
+	s.retireRoom(code)
+	state := &connection{conn: conn}
+	checkGone := func() {
+		t.Helper()
+		_, raw, err := client.ReadMessage()
+		var msg protocol.Error
+		if err != nil || json.Unmarshal(raw, &msg) != nil || msg.T != "error" || msg.Code != protocol.ErrCodeNoRoom {
+			t.Fatalf("retired room response: %s (%v)", raw, err)
+		}
+	}
+	if s.bind(state, room, sess, "ghost") {
+		t.Fatal("captured room accepted a seat after retirement")
+	}
+	checkGone()
+	s.resume(state, room, token)
+	checkGone()
+	if state.room != nil || state.seat != nil {
+		t.Fatal("captured room accepted a resume after retirement")
+	}
+	s.observe(state, room)
+	checkGone()
+	if state.watching != nil {
+		t.Fatal("captured room accepted an observer after retirement")
+	}
+}
+
+func TestConcurrentJoinsAndRetirement(t *testing.T) {
+	s := startTestServer(t, Config{})
+	for round := 0; round < 12; round++ {
+		host := dialTest(t, s)
+		sendTest(t, host, `{"v":0,"t":"room_create","game":"king"}`)
+		readUntil(t, host, "seat_assigned")
+		code := readUntil(t, host, "room")["code"].(string)
+		peers := make([]*ws.Client, 8)
+		for i := range peers {
+			peers[i] = dialTest(t, s)
+		}
+		type outcome struct {
+			joined bool
+			err    error
+		}
+		results := make(chan outcome, len(peers))
+		gate := make(chan struct{})
+		for _, peer := range peers {
+			go func(peer *ws.Client) {
+				<-gate
+				if err := peer.WriteText([]byte(fmt.Sprintf(`{"v":0,"t":"join","code":%q}`, code))); err != nil {
+					results <- outcome{err: err}
+					return
+				}
+				for {
+					_, data, err := peer.ReadMessage()
+					if err != nil {
+						results <- outcome{err: err}
+						return
+					}
+					var msg map[string]any
+					if err := json.Unmarshal(data, &msg); err != nil {
+						results <- outcome{err: err}
+						return
+					}
+					if msg["t"] == "seat_assigned" || msg["t"] == "error" {
+						results <- outcome{joined: msg["t"] == "seat_assigned"}
+						return
+					}
+				}
+			}(peer)
+		}
+		leaveErr := make(chan error, 1)
+		go func() {
+			<-gate
+			leaveErr <- host.WriteText([]byte(`{"v":0,"t":"leave"}`))
+		}()
+		close(gate)
+		if err := <-leaveErr; err != nil {
+			t.Fatal(err)
+		}
+		joined := false
+		for range peers {
+			select {
+			case result := <-results:
+				if result.err != nil {
+					t.Fatal(result.err)
+				}
+				joined = joined || result.joined
+			case <-time.After(3 * time.Second):
+				t.Fatal("concurrent join did not finish")
+			}
+		}
+		if joined {
+			if _, err := s.hub.Room(code); err != nil || s.session(code) == nil {
+				t.Fatalf("successful join has no live room: %v", err)
+			}
+		}
+		for _, peer := range peers {
+			_ = peer.Close()
+		}
+		_ = host.Close()
+		s.retireRoom(code)
+	}
+}
+
+func TestRetiredRoomDoesNotArmDetach(t *testing.T) {
+	s := startTestServer(t, Config{})
+	host := dialTest(t, s)
+	sendTest(t, host, `{"v":0,"t":"room_create","game":"king"}`)
+	readUntil(t, host, "seat_assigned")
+	code := readUntil(t, host, "room")["code"].(string)
+	room, err := s.hub.Room(code)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.retireRoom(code)
+	_ = host.Close()
+	deadline := time.Now().Add(time.Second)
+	for {
+		s.mu.Lock()
+		count := len(s.sockets)
+		s.mu.Unlock()
+		if count == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("socket did not close")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if state := room.SeatState(0); state != "connected" {
+		t.Fatalf("retired room detached and armed grace: %q", state)
+	}
 }
