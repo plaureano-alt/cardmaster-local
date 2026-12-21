@@ -1165,7 +1165,8 @@ export class ProtocolClient {
       this.failSocket(); // the previous probe never got an answer
       return;
     }
-    if (!this.send({ t: 'req_scoresheet' })) return;
+    const probe = this.seat === null ? { t: 'room_list', limit: 1 } : { t: 'req_scoresheet' };
+    if (!this.send(probe)) return;
     this.probeTimer = this.setTimeout(() => {
       this.probeTimer = null;
       if (this.open) this.failSocket(); // probed into the void: dead socket

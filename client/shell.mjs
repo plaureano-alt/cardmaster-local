@@ -343,6 +343,7 @@ export function mountShell(ctx) {
     clearHome: () => { homeData = null; } });
   const screens = SCREENS.concat(online.additionalScreens());
   let homeData = null, homeEpoch = 0, homeStatus = 'idle', homeRetryTimer = null, disposed = false, tvEpoch = 0;
+  let tvCreateEpoch = 0, tvCreateAbort = null;
   function clearHomeRetry() {
     if (homeRetryTimer !== null) (C.doc.defaultView?.clearTimeout || clearTimeout)(homeRetryTimer);
     homeRetryTimer = null;
@@ -437,9 +438,9 @@ export function mountShell(ctx) {
             : C.T('home.decay', { rate: Number(r.daily_decay).toFixed(2), p: Math.round(Number(r.rate) * 100) }));
           return `<button class="home-rank ${game}" type="button" data-act="top10" data-game="${game}"><b>${labels[i]} ${icons[i]}</b><strong>${ranked && r.rank ? `#${esc(r.rank)}` : esc(C.T('home.unranked'))}</strong>${ranked ? `<span>${esc(Number(r.rating).toFixed(2))}</span><small class="${r.frozen ? 'home-safe' : ''}">${esc(status)}</small>` : ''}</button>`;
         }).join('')}</div><p class="home-recovery">${esc(C.T('home.recovery'))}</p>` + article(homeData?.profile, true)) : '';
-      const tvMenu = isTVMode() ? `<button class="btn big" type="button" data-act="tv-table">${esc(C.T('loc.tv_mode_btn'))}</button>`
+      const tvMenu = isTVMode() ? `<button class="btn big" type="button" data-act="tv-table"${S.tvPending ? ' aria-disabled="true"' : ''}>${esc(C.T('loc.tv_mode_btn'))}</button>`
         + (S.tvSelect ? `<p>${esc(C.T('loc.tv_mode_hint'))}</p><div class="home-quick-play">${['king', 'sueca', 'bridge'].map((game) =>
-          `<button class="btn big" type="button" data-act="tv-game" data-game="${game}"${S.tvPending ? ' disabled' : ''}>${esc(game[0].toUpperCase() + game.slice(1))}</button>`).join('')}</div>` : '') : '';
+          `<button class="btn big" type="button" data-act="tv-game" data-game="${game}"${S.tvPending ? ' aria-disabled="true"' : ''}>${esc(game[0].toUpperCase() + game.slice(1))}</button>`).join('')}</div>` : '') : '';
       const menu = panel(`<nav class="home-menu">${tvMenu}${HOME_MENU.map(({ action, key }, i) =>
         `<button class="btn big${i ? ' ghost' : ''}" type="button" data-act="${action}">${esc(C.T(key))}</button>`,
       ).join('')}</nav>` + (!accountState.account ? `<div class="home-quick-play">${['sueca', 'king'].map((game) =>
@@ -1070,6 +1071,7 @@ export function mountShell(ctx) {
   /** @param {string} next @returns {string} */
   function go(next) {
     if (!screens.includes(next)) return S.screen;
+    if (next !== 'tv-room') cancelTVCreate();
     if (next !== S.screen) clearHomeRetry();
     const enteringRoom = ['room', 'tv-room'].includes(next) && S.screen !== next;
     if (next !== 'room') {
@@ -1312,7 +1314,7 @@ export function mountShell(ctx) {
         if (['room', 'tv-room'].includes(S.screen) && isLocalMode() && homeStatus !== 'loading') void fetchHome();
         break;
       case 'tv-table':
-        if (isTVMode() && S.screen === 'home') {
+        if (isTVMode() && S.screen === 'home' && !S.tvPending) {
           S.tvSelect = true;
           render();
           C.app.querySelector('[data-act="tv-game"]')?.focus?.();
@@ -1699,17 +1701,46 @@ export function mountShell(ctx) {
     C.client.connect(wsUrl);
   }
 
+  function cancelTVCreate() {
+    if (!tvCreateAbort) return;
+    tvCreateEpoch += 1;
+    const controller = tvCreateAbort;
+    tvCreateAbort = null;
+    S.tvPending = false;
+    controller.abort();
+  }
+
+  function renderTVCreate(game) {
+    const focused = C.doc.activeElement;
+    const act = focused?.dataset?.act;
+    const focusGame = focused?.dataset?.game;
+    render();
+    if (C.doc.activeElement !== C.doc.body) return;
+    if (focused === C.doc.body || (act === 'tv-game' && focusGame === game)) {
+      C.app.querySelector(`[data-act="tv-game"][data-game="${game}"]`)?.focus?.();
+    } else if (/^[a-z0-9-]+$/i.test(act ?? '')) {
+      const gameSelector = /^[a-z0-9-]+$/i.test(focusGame ?? '') ? `[data-game="${focusGame}"]` : '';
+      C.app.querySelector(`[data-act="${act}"]${gameSelector}`)?.focus?.();
+    }
+  }
+
   async function createTVRoom(game) {
     if (S.tvPending || !['king', 'sueca', 'bridge'].includes(game)) return;
+    const epoch = ++tvCreateEpoch;
+    const controller = new AbortController();
+    tvCreateAbort = controller;
+    const current = () => epoch === tvCreateEpoch && !disposed;
     S.tvPending = true;
     S.notice = '';
-    render();
+    renderTVCreate(game);
     try {
       const response = await C.doc.defaultView.fetch('/api/local/tv-room', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ game }),
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ game }), signal: controller.signal,
       });
+      if (!current() || S.screen !== 'home') return;
       if (!response.ok) throw new Error('room unavailable');
       const data = await response.json();
+      if (!current() || S.screen !== 'home') return;
       const code = parseRoomCode(data?.code);
       if (!code) throw new Error('invalid room');
       S.code = code;
@@ -1720,12 +1751,17 @@ export function mountShell(ctx) {
       go('tv-room');
       C.app.querySelector('[data-act="tv-start"]')?.focus?.();
     } catch {
-      S.tvObserving = false;
-      S.notice = C.T('err.generic');
+      if (current() && S.screen === 'home') {
+        S.tvObserving = false;
+        S.notice = C.T('err.generic');
+      }
     } finally {
-      S.tvPending = false;
-      if (S.screen === 'tv-room') renderLocalRoom();
-      else render();
+      if (current()) {
+        tvCreateAbort = null;
+        S.tvPending = false;
+        if (S.screen === 'tv-room') renderLocalRoom();
+        else if (S.screen === 'home') renderTVCreate(game);
+      }
     }
   }
 
@@ -1855,6 +1891,7 @@ export function mountShell(ctx) {
    * @param {{code?: string}} msg
    */
   function onError(msg) {
+    if (S.tvFailed && msg?.why !== 'bot_driver_failed') return;
     S.quickPlayPending = null;
     S.pendingPlayAs = null;
     S.pendingTableName = null;
@@ -2123,7 +2160,7 @@ export function mountShell(ctx) {
     screens,
     personaStore,
     nickForWire,
-    unmount: () => { disposed = true; homeEpoch++; clearHomeRetry(); },
+    unmount: () => { disposed = true; homeEpoch++; clearHomeRetry(); cancelTVCreate(); },
   };
 }
 

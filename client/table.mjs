@@ -969,8 +969,10 @@ function nameOf(roster, seat, you, T = null, seats = 4, replay = false) {
  * @returns {string}
  */
 export function positionName(seat, you, seats, T, replay = false) {
-  const slot = slotForSeat(seat, Number(you) || 0, seats);
-  return T(slot === 'bottom' ? (replay ? 'seat.bottom' : 'seat.me')
+  const viewer = Number(you);
+  const observer = !Number.isInteger(viewer) || viewer < 0 || viewer >= seats;
+  const slot = slotForSeat(seat, observer ? 0 : viewer, seats);
+  return T(slot === 'bottom' ? (replay || observer ? 'seat.bottom' : 'seat.me')
     : slot === 'left' ? 'seat.left' : slot === 'top' ? 'seat.top' : 'seat.right');
 }
 
@@ -1072,7 +1074,9 @@ export function auctionSpeechMarkup(view, seat) {
 
 export function seatGroup(view, seat, opts = {}) {
   const you = Number(view.you);
-  const band = seatBand(seat, you, Number(view.seats) || 4).band;
+  const seats = Number(view.seats) || 4;
+  const perspective = Number.isInteger(you) && you >= 0 && you < seats ? you : 0;
+  const band = seatBand(seat, perspective, seats).band;
   const row = (view.roster || [])[seat] || { i: seat, conn: 'gone', name: '' };
   const mine = seat === you;
   const unnamedSelf = mine && (view.unnamedSelf === true || !String(row.name || '').trim());
@@ -1256,8 +1260,9 @@ function scoreNumberMarkup(value, cls, showZero = false) {
  * @returns {number|null}
  */
 export function seatForSlot(view, slotName, you = Number(view.you), seats = Number(view.seats) || 4) {
+  const perspective = Number.isInteger(you) && you >= 0 && you < seats ? you : 0;
   for (let s = 0; s < seats; s += 1) {
-    if (slotForSeat(s, you, seats) === slotName) return s;
+    if (slotForSeat(s, perspective, seats) === slotName) return s;
   }
   return null;
 }
@@ -1380,8 +1385,8 @@ export function scoreTableMarkup(view, opts = {}) {
     const global = scoreValue(view.globalScores?.[s]);
     const running = scoreValue(view.handScores?.[s]);
     const name = String(view.seatName(s) || `#${s + 1}`);
-    const slot = slotForSeat(s, Number(view.you) || 0, seats);
-    const label = `<span class="${slot === 'bottom' ? 'me' : 'pos'}" data-act="seat-info" role="button" tabindex="0" title="${esc(name)}" aria-label="${esc(name)}">${esc(name)}</span>`;
+    const viewer = Number(view.you);
+    const label = `<span class="${viewer === s ? 'me' : 'pos'}" data-act="seat-info" role="button" tabindex="0" title="${esc(name)}" aria-label="${esc(name)}">${esc(name)}</span>`;
     const previous = opts.previous;
     const pulse = (before, after) => scoreCellChanged(before, after) ? ' score-cell-changed' : '';
     const globalPulse = pulse(previous?.globalScores?.[s], global);
@@ -1580,12 +1585,13 @@ export function feltMarkup(view, opts = {}) {
     .join('; ');
   const seats = Number(view.seats) || 4;
   const you = Number(view.you);
+  const observer = !Number.isInteger(you) || you < 0 || you >= seats;
   // P4b: the trick winner's chip is highlighted while its card pops.
   const pop = opts.pop === undefined ? view.wonPop : opts.pop;
   const wonSeat = pop ? Number(pop.seat) : -1;
   const groups = [];
   for (let s = 0; s < seats; s += 1) {
-    if (s === you) continue;
+    if (!observer && s === you) continue;
     const badges = [];
     if (view.phase === 'auction' && view.auction.beneficiado != null && Number(view.auction.beneficiado) === s) {
       badges.push({ key: 'badge.party_owner', cls: 'owner' });
@@ -1601,7 +1607,7 @@ export function feltMarkup(view, opts = {}) {
       badges,
     }));
   }
-  groups.push(seatGroup(view, you, { king: true, tier, compact: phone, scale: varScale, T: opts.T,
+  if (!observer) groups.push(seatGroup(view, you, { king: true, tier, compact: phone, scale: varScale, T: opts.T,
     badges: view.phase === 'auction' && view.auction.beneficiado != null && Number(view.auction.beneficiado) === you
       ? [{ key: 'badge.party_owner', cls: 'owner' }] : [],
     active: view.phase === 'auction' && view.expectedSeat == null
@@ -3474,8 +3480,9 @@ export function mountTable(ctx) {
       });
       // The server-name fallback is translated at rebuild time. Preserve its
       // provenance so a locale-only repaint does not mistake old copy for a nick.
-      view.unnamedSelf = !resolvePlayerIdentities({ seats: C.client.room?.seats, names: serverNames(C.client),
-        viewer: C.client.seat, replay: Boolean(tableClock(C.client)), T: C.T })[view.you]?.known;
+      view.unnamedSelf = Number.isInteger(view.you) && view.you >= 0 && view.you < view.seats
+        && !resolvePlayerIdentities({ seats: C.client.room?.seats, names: serverNames(C.client),
+          viewer: C.client.seat, replay: Boolean(tableClock(C.client)), T: C.T })[view.you]?.known;
       // Pure markup helpers retain their data seams; live moments are owned
       // only by this mount, not by the disposable event fold.
       view.notice = null;

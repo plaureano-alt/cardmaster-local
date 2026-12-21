@@ -420,7 +420,7 @@ export function scoreReadout(model) {
  */
 export function lastTrickWinner(model) {
   const tricks = Array.isArray(model.bridge?.tricks) ? model.bridge.tricks : [];
-  const last = tricks[tricks.length - 1];
+  const last = tricks.at(-1);
   return last && Number.isFinite(Number(last.winner)) && num(last.winner, -1) >= 0 ? num(last.winner) : null;
 }
 
