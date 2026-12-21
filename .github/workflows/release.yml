@@ -19,7 +19,7 @@ jobs:
       - run: go vet ./...
       - name: Check structural policy
         run: |
-          python3 .github/test_policy.py
+          python3 .github/policy_test.py
           python3 .github/policy.py
       - run: mkdir -p desktop/binaries && go build -o desktop/binaries/locald-x86_64-unknown-linux-gnu ./cmd/locald
       - run: cargo install tauri-cli --version 2.12.6 --locked

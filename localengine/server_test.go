@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -235,6 +236,154 @@ func TestCloseReleasesLANListeners(t *testing.T) {
 			t.Fatalf("LAN listener not released at %s: %v", addr, err)
 		}
 		_ = ln.Close()
+	}
+}
+
+func TestLANURLsFollowInterfaceChanges(t *testing.T) {
+	s := startTestServer(t, Config{Addr: ":0"})
+	urls := s.LANURLs()
+	if len(urls) == 0 {
+		t.Skip("no LAN listener available for interface simulation")
+	}
+	target := urls[0]
+	host, _, err := net.SplitHostPort(strings.TrimPrefix(target, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	setIPs := func(addresses ...string) {
+		s.lanMu.Lock()
+		s.lanIPsFn = func() ([]string, error) { return addresses, nil }
+		s.lanMu.Unlock()
+	}
+	setIPs()
+	if got := s.LANURLs(); len(got) != 0 {
+		t.Fatalf("removed interfaces still advertised: %v", got)
+	}
+	blocker, err := net.Listen("tcp4", strings.TrimPrefix(target, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blocker.Close()
+	setIPs(host)
+	if got := s.LANURLs(); len(got) != 0 {
+		t.Fatalf("occupied interface was advertised: %v", got)
+	}
+	_ = blocker.Close()
+	if got := s.LANURLs(); len(got) != 1 || got[0] != target {
+		t.Fatalf("new interface not advertised: %v", got)
+	}
+	other, err := net.Listen("tcp4", strings.TrimPrefix(target, "http://"))
+	if err == nil {
+		_ = other.Close()
+		t.Fatal("new LAN address was advertised without an exclusive listener")
+	}
+	setIPs()
+	if got := s.LANURLs(); len(got) != 0 {
+		t.Fatalf("removed interface still advertised: %v", got)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := s.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	setIPs(host)
+	if got := s.LANURLs(); len(got) != 0 {
+		t.Fatalf("closed engine advertised an interface: %v", got)
+	}
+}
+
+func TestLANSyncDiscoveryFailureKeepsOwnedListeners(t *testing.T) {
+	s := startTestServer(t, Config{Addr: ":0"})
+	urls := s.LANURLs()
+	if len(urls) == 0 {
+		t.Skip("no LAN listener available for interface simulation")
+	}
+	target := urls[0]
+	host, _, err := net.SplitHostPort(strings.TrimPrefix(target, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.lanMu.Lock()
+	s.lanIPsFn = func() ([]string, error) { return nil, fmt.Errorf("interface lookup unavailable") }
+	s.lanMu.Unlock()
+	if got := s.LANURLs(); len(got) != 0 {
+		t.Fatalf("unknown interfaces were advertised: %v", got)
+	}
+	other, err := net.Listen("tcp4", strings.TrimPrefix(target, "http://"))
+	if err == nil {
+		_ = other.Close()
+		t.Fatal("lookup failure released a previously owned listener")
+	}
+	s.lanMu.Lock()
+	s.lanIPsFn = func() ([]string, error) { return []string{host}, nil }
+	s.lanMu.Unlock()
+	if got := s.LANURLs(); len(got) != 1 || got[0] != target {
+		t.Fatalf("listener not preserved after recovery: %v", got)
+	}
+}
+
+func TestLANSyncStopsAfterSyntheticPermissionDenial(t *testing.T) {
+	calls := 0
+	s := &Server{lanIPsFn: func() ([]string, error) {
+		calls++
+		return nil, fmt.Errorf("synthetic interface error: %w", os.ErrPermission)
+	}}
+	s.lanMu.Lock()
+	first := s.reconcileLANLocked()
+	second := s.reconcileLANLocked()
+	s.lanMu.Unlock()
+	if first == nil || second == nil || calls != 1 {
+		t.Fatalf("expected one failed discovery, got calls=%d first=%v second=%v", calls, first, second)
+	}
+}
+
+func TestLANSyncConcurrentClose(t *testing.T) {
+	s := startTestServer(t, Config{Addr: ":0"})
+	urls := s.LANURLs()
+	if len(urls) == 0 {
+		t.Skip("no LAN listener available for interface simulation")
+	}
+	host, _, err := net.SplitHostPort(strings.TrimPrefix(urls[0], "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := 0; i < 20; i++ {
+			var addresses []string
+			if i%2 == 0 {
+				addresses = []string{host}
+			}
+			s.lanMu.Lock()
+			s.lanIPsFn = func() ([]string, error) { return addresses, nil }
+			s.lanMu.Unlock()
+			_ = s.LANURLs()
+		}
+	}()
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for j := 0; j < 20; j++ {
+				_ = s.LANURLs()
+			}
+		}()
+	}
+	close(start)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	err = s.Close(ctx)
+	wg.Wait()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := s.LANURLs(); len(got) != 0 {
+		t.Fatalf("closed engine advertised LAN addresses: %v", got)
 	}
 }
 

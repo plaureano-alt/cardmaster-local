@@ -55,7 +55,8 @@ class PolicyTests(unittest.TestCase):
                 saved.rename(source)
 
     def test_rejects_test_files_and_fixture_directories(self):
-        for name in ("nested/demo.test.mjs", "nested/test-demo.mjs", "nested/fixtures/example"):
+        for name in ("test.mjs", "test-support.mjs", "run-suite-subset.mjs",
+                     "nested/demo.test.mjs", "nested/test-demo.mjs", "nested/fixtures/example"):
             with self.subTest(name=name):
                 path = self.root / "client" / name
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -65,6 +66,25 @@ class PolicyTests(unittest.TestCase):
                 if path.parent.name == "fixtures":
                     path.parent.rmdir()
 
+    def test_rejects_excluded_names_and_directories(self):
+        prefixes = ("on" + "line-", "ac" + "counts", "account" + "-panel",
+                    "bot-key" + "-manager", "endgame" + "-share", "rat" + "ing",
+                    "storage" + "-status", "local" + "-fixture")
+        names = [("re" + "play") + ".mjs", "nested/mini-" + ("re" + "play") + ".json"]
+        names += [prefix + "extra.mjs" for prefix in prefixes]
+        names += [prefix + "dir/example.mjs" for prefix in prefixes]
+        for name in names:
+            with self.subTest(name=name):
+                path = self.root / "client" / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("ok")
+                try:
+                    self.check(False)
+                finally:
+                    path.unlink()
+                    if path.parent != self.root / "client":
+                        path.parent.rmdir()
+
     def test_rejects_markers_in_either_surface(self):
         for name in ("index.html", "styles.css"):
             with self.subTest(name=name):
@@ -72,6 +92,16 @@ class PolicyTests(unittest.TestCase):
                 path.write_text(MARKER)
                 self.check(False)
                 path.write_text("ok")
+
+    def test_rejects_markers_in_all_shipped_text(self):
+        for name in ("client/shell.mjs", "server/king/engine.go", "locales/en.json",
+                     "client/help.html", "client/nested.css"):
+            with self.subTest(name=name):
+                path = self.root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(MARKER)
+                self.check(False)
+                path.unlink()
 
 
 if __name__ == "__main__":

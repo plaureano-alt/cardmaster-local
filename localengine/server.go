@@ -33,7 +33,13 @@ type Config struct {
 type Server struct {
 	cfg          Config
 	listener     net.Listener
-	lanListeners []net.Listener
+	lanMu        sync.Mutex
+	lanListeners map[string]net.Listener
+	lanIPsFn     func() ([]string, error)
+	lanDynamic   bool
+	lanClosed    bool
+	lanDenied    error
+	lanLastError string
 	http         *http.Server
 	cancel       context.CancelFunc
 	ctx          context.Context
@@ -120,29 +126,6 @@ func Start(cfg Config) (*Server, error) {
 		listener.Close()
 		return nil, err
 	}
-	if wildcard && !cfg.LocalhostOnly && !ipv6Wildcard {
-		addresses, err := candidateLANAddresses()
-		if err != nil {
-			cancel()
-			_ = listener.Close()
-			return nil, err
-		}
-		for _, address := range addresses {
-			ln, err := listenExclusive("tcp4", net.JoinHostPort(address, portString(s.Port())))
-			if err != nil {
-				if isPermissionError(err) {
-					for _, opened := range s.lanListeners {
-						_ = opened.Close()
-					}
-					cancel()
-					_ = listener.Close()
-					return nil, err
-				}
-				continue
-			}
-			s.lanListeners = append(s.lanListeners, ln)
-		}
-	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/local/status", s.status)
 	mux.HandleFunc("/api/home", s.home)
@@ -159,16 +142,29 @@ func Start(cfg Config) (*Server, error) {
 		mux.ServeHTTP(w, r)
 	})
 	s.http = &http.Server{Handler: handler}
-	for _, ln := range append([]net.Listener{s.listener}, s.lanListeners...) {
-		go func(ln net.Listener) { _ = s.http.Serve(ln) }(ln)
+	s.lanDynamic = wildcard && !cfg.LocalhostOnly && !ipv6Wildcard
+	s.lanIPsFn = candidateLANAddresses
+	s.lanListeners = make(map[string]net.Listener)
+	abort := func() {
+		ctx, stop := context.WithTimeout(context.Background(), 2*time.Second)
+		if s.Close(ctx) != nil {
+			_ = s.http.Close()
+		}
+		stop()
+	}
+	go func() { _ = s.http.Serve(s.listener) }()
+	if s.lanDynamic {
+		s.lanMu.Lock()
+		err := s.reconcileLANLocked()
+		s.lanMu.Unlock()
+		if err != nil {
+			abort()
+			return nil, err
+		}
 	}
 	if wildcard {
 		if err := s.verifyInstance(); err != nil {
-			for _, ln := range append([]net.Listener{s.listener}, s.lanListeners...) {
-				_ = ln.Close()
-			}
-			_ = s.http.Close()
-			cancel()
+			abort()
 			return nil, err
 		}
 	}
@@ -212,6 +208,14 @@ func (s *Server) verifyInstance() error {
 
 func (s *Server) Close(ctx context.Context) error {
 	s.cancel()
+	s.lanMu.Lock()
+	s.lanClosed = true
+	listeners := make([]net.Listener, 0, len(s.lanListeners)+1)
+	listeners = append(listeners, s.listener)
+	for _, ln := range s.lanListeners {
+		listeners = append(listeners, ln)
+	}
+	s.lanMu.Unlock()
 	s.mu.Lock()
 	s.closed = true
 	for c := range s.sockets {
@@ -219,7 +223,7 @@ func (s *Server) Close(ctx context.Context) error {
 	}
 	s.mu.Unlock()
 	err := s.http.Shutdown(ctx)
-	for _, ln := range append([]net.Listener{s.listener}, s.lanListeners...) {
+	for _, ln := range listeners {
 		_ = ln.Close()
 	}
 	for _, code := range s.hub.Codes() {
