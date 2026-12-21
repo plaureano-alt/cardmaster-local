@@ -91,11 +91,43 @@ final class AppleEngineLifecycleTests: XCTestCase {
         XCTAssertEqual(backend.stopped.wait(timeout: .now() + 1), .success)
     }
 
-    func testConfirmationTreatsUnknownAndNonzeroAsUnsafe() {
-        XCTAssertFalse(AppleEngineLifecycle.requiresRestartConfirmation(activeRooms: 0))
+    func testConfirmationIsRequiredEvenWhenCurrentlyIdle() {
+        XCTAssertTrue(AppleEngineLifecycle.requiresRestartConfirmation(activeRooms: 0))
         XCTAssertTrue(AppleEngineLifecycle.requiresRestartConfirmation(activeRooms: 1))
         XCTAssertTrue(AppleEngineLifecycle.requiresRestartConfirmation(activeRooms: -1))
         XCTAssertTrue(AppleEngineLifecycle.requiresRestartConfirmation(activeRooms: nil))
+    }
+
+    func testTerminatedWebContentWaitsForAValidEngineAndReloadsOnce() {
+        var recovery = AppleWebContentRecovery()
+        XCTAssertNil(recovery.engineReady(port: 4000))
+        recovery.request()
+        recovery.request()
+        XCTAssertNil(recovery.engineReady(port: 0))
+        XCTAssertEqual(recovery.engineReady(port: 4000)?.absoluteString, "http://127.0.0.1:4000/")
+        XCTAssertNil(recovery.engineReady(port: 4000))
+    }
+
+    func testTerminatedWebContentPreservesUnknownEngineAndReloads() throws {
+        let backend = FakeEngine()
+        backend.health = .unknown
+        let lifecycle = AppleEngineLifecycle(backend: backend)
+        var recovery = AppleWebContentRecovery()
+        recovery.request()
+        let port = try lifecycle.start(localhostOnly: false)
+        XCTAssertEqual(backend.events, [])
+        XCTAssertEqual(recovery.engineReady(port: port)?.absoluteString, "http://127.0.0.1:4000/")
+    }
+
+    func testTerminatedWebContentReplacesDeadEngineBeforeReload() throws {
+        let backend = FakeEngine()
+        backend.health = .dead
+        let lifecycle = AppleEngineLifecycle(backend: backend)
+        var recovery = AppleWebContentRecovery()
+        recovery.request()
+        let port = try lifecycle.start(localhostOnly: false)
+        XCTAssertEqual(backend.events, ["stop", "start:false"])
+        XCTAssertEqual(recovery.engineReady(port: port)?.absoluteString, "http://127.0.0.1:5000/")
     }
 
     func testLANURLJSONRejectsMalformedAndNonStringArrays() {

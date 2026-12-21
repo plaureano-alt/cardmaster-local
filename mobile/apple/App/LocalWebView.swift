@@ -10,8 +10,10 @@ typealias NativeWebView = NSViewRepresentable
 
 struct LocalWebView: NativeWebView {
     let port: Int
+    let engine: AppleEngineService
+    let reloadGeneration: Int
 
-    func makeCoordinator() -> Coordinator { Coordinator(port: port) }
+    func makeCoordinator() -> Coordinator { Coordinator(port: port, engine: engine) }
 
     #if os(iOS)
     func makeUIView(context: Context) -> WKWebView { createWebView(context: context) }
@@ -30,15 +32,26 @@ struct LocalWebView: NativeWebView {
 
     private func update(_ webView: WKWebView, context: Context) {
         context.coordinator.port = port
-        guard context.coordinator.loadedPort != port else { return }
+        guard context.coordinator.loadedPort != port ||
+              context.coordinator.loadedReloadGeneration != reloadGeneration else { return }
         context.coordinator.loadedPort = port
+        context.coordinator.loadedReloadGeneration = reloadGeneration
         webView.load(URLRequest(url: AppleUrlRouter.startURL(port: port)))
     }
 
     final class Coordinator: NSObject, WKNavigationDelegate {
         var port: Int
         var loadedPort = 0
-        init(port: Int) { self.port = port }
+        var loadedReloadGeneration = -1
+        private let engine: AppleEngineService
+        init(port: Int, engine: AppleEngineService) {
+            self.port = port
+            self.engine = engine
+        }
+
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            engine.handleWebContentTerminated()
+        }
 
         func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                      decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {

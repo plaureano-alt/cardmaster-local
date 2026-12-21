@@ -29,7 +29,7 @@ func Start(cacheDir string, localhostOnly bool) (int, error) {
 		return 0, errors.New("server already started")
 	}
 	s, err := startLocal(localengine.Config{
-		Addr:          ":0",
+		Addr:          ":8765",
 		CacheDir:      cacheDir,
 		LocalhostOnly: localhostOnly,
 	})

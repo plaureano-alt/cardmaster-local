@@ -51,6 +51,58 @@ func TestAppleStartPortHealthStatusAndLANURLs(t *testing.T) {
 	}
 }
 
+func TestApplePreferredPortIsStableAfterRestart(t *testing.T) {
+	original := startLocal
+	startLocal = func(cfg localengine.Config) (*localengine.Server, error) {
+		cfg.UpstreamOrigin = "http://127.0.0.1:1"
+		cfg.UpstreamWS = "ws://127.0.0.1:1/ws"
+		return localengine.Start(cfg)
+	}
+	t.Cleanup(func() { _ = Stop(); startLocal = original })
+	probe, err := net.Listen("tcp4", "127.0.0.1:8765")
+	if err != nil {
+		t.Fatalf("cannot verify preferred port: %v", err)
+	}
+	if err := probe.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cache := t.TempDir()
+	for i := 0; i < 2; i++ {
+		port, err := Start(cache, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if port != 8765 {
+			t.Fatalf("cycle %d: preferred port = %d, want 8765", i, port)
+		}
+		if err := Stop(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestAppleFallsBackWhenPreferredPortIsOccupied(t *testing.T) {
+	original := startLocal
+	startLocal = func(cfg localengine.Config) (*localengine.Server, error) {
+		cfg.UpstreamOrigin = "http://127.0.0.1:1"
+		cfg.UpstreamWS = "ws://127.0.0.1:1/ws"
+		return localengine.Start(cfg)
+	}
+	t.Cleanup(func() { _ = Stop(); startLocal = original })
+	occupied, err := net.Listen("tcp4", "127.0.0.1:8765")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer occupied.Close()
+	port, err := Start(t.TempDir(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if port <= 0 || port == 8765 || HealthStatus() != "healthy" {
+		t.Fatalf("fallback port = %d, health = %s", port, HealthStatus())
+	}
+}
+
 func TestAppleBlockedSiblingAndStopRetry(t *testing.T) {
 	originalStart, originalClose := startLocal, closeLocal
 	startLocal = func(cfg localengine.Config) (*localengine.Server, error) {

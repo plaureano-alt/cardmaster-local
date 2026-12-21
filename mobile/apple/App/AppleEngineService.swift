@@ -34,6 +34,7 @@ private final class BindBackend: AppleEngineBackend {
 final class AppleEngineService: ObservableObject {
     @Published private(set) var port = 0
     @Published private(set) var instanceID = ""
+    @Published private(set) var webReloadGeneration = 0
     @Published private(set) var localhostOnly: Bool
     @Published private(set) var busy = false
     @Published var confirmRestart = false
@@ -43,6 +44,7 @@ final class AppleEngineService: ObservableObject {
     private let lifecycle: AppleEngineLifecycle
     private let defaults: UserDefaults
     private var desiredMode: Bool?
+    private var webRecovery = AppleWebContentRecovery()
     #if os(macOS)
     private var activity: NSObjectProtocol?
     private var terminationObserver: NSObjectProtocol?
@@ -76,6 +78,7 @@ final class AppleEngineService: ObservableObject {
                     self.port = newPort
                     self.busy = false
                     self.keepAwake()
+                    self.completeWebRecovery(port: newPort)
                 }
             } catch {
                 let port = Int(ApplebindPort())
@@ -91,27 +94,20 @@ final class AppleEngineService: ObservableObject {
 
     func requestModeChange(_ mode: Bool) {
         guard !busy, !confirmRestart, mode != localhostOnly else { return }
-        busy = true
-        queue.async {
-            let health = self.backend.healthStatus()
-            let rooms: Int? = health == .healthy ? Int(ApplebindActiveRooms()) : nil
-            DispatchQueue.main.async {
-                self.busy = false
-                self.desiredMode = mode
-                if AppleEngineLifecycle.requiresRestartConfirmation(activeRooms: rooms) {
-                    self.confirmRestart = true
-                } else {
-                    self.confirmModeChange()
-                }
-            }
-        }
+        desiredMode = mode
+        confirmRestart = AppleEngineLifecycle.requiresRestartConfirmation(activeRooms: nil)
     }
 
-    func cancelModeChange() { desiredMode = nil }
+    func cancelModeChange() {
+        desiredMode = nil
+        confirmRestart = false
+        if webRecovery.isPending { resume() }
+    }
 
     func confirmModeChange() {
         guard let mode = desiredMode, !busy else { return }
         desiredMode = nil
+        confirmRestart = false
         busy = true
         queue.async {
             do {
@@ -124,6 +120,7 @@ final class AppleEngineService: ObservableObject {
                     self.port = newPort
                     self.busy = false
                     self.keepAwake()
+                    self.completeWebRecovery(port: newPort)
                 }
             } catch {
                 let port = Int(ApplebindPort())
@@ -134,6 +131,17 @@ final class AppleEngineService: ObservableObject {
                     self.errorMessage = error.localizedDescription
                 }
             }
+        }
+    }
+
+    func handleWebContentTerminated() {
+        webRecovery.request()
+        resume()
+    }
+
+    private func completeWebRecovery(port: Int) {
+        if webRecovery.engineReady(port: port) != nil {
+            webReloadGeneration += 1
         }
     }
 

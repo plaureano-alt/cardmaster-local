@@ -55,7 +55,7 @@ private struct ContentView: View {
             }
             #endif
             if engine.port > 0 {
-                LocalWebView(port: engine.port)
+                LocalWebView(port: engine.port, engine: engine, reloadGeneration: engine.webReloadGeneration)
                     .id(engine.instanceID)
             } else {
                 ProgressView("Starting CardMaster Local…")
@@ -64,9 +64,9 @@ private struct ContentView: View {
         }
         .alert("Restart the local server?", isPresented: $engine.confirmRestart) {
             Button("Cancel", role: .cancel) { engine.cancelModeChange() }
-            Button("Restart", role: .destructive) { engine.confirmModeChange() }
+            Button("Restart & Switch", role: .destructive) { engine.confirmModeChange() }
         } message: {
-            Text("Active games may be interrupted.")
+            Text("Switching network mode restarts the local server and ends any active games.")
         }
         .alert("Server Error", isPresented: Binding(
             get: { engine.errorMessage != nil },

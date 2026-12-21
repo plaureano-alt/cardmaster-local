@@ -52,13 +52,28 @@ public final class AppleEngineLifecycle {
     }
 
     public static func requiresRestartConfirmation(activeRooms: Int?) -> Bool {
-        guard let activeRooms else { return true }
-        return activeRooms != 0
+        true
     }
 
     public static func parseLANURLsJSON(_ json: String) -> [String] {
         guard let data = json.data(using: .utf8),
               let urls = try? JSONDecoder().decode([String].self, from: data) else { return [] }
         return urls
+    }
+}
+
+public struct AppleWebContentRecovery {
+    public private(set) var isPending = false
+
+    public init() {}
+
+    public mutating func request() {
+        isPending = true
+    }
+
+    public mutating func engineReady(port: Int) -> URL? {
+        guard isPending, (1...65535).contains(port) else { return nil }
+        isPending = false
+        return AppleUrlRouter.startURL(port: port)
     }
 }
