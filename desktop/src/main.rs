@@ -1,6 +1,6 @@
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
-    net::{SocketAddr, TcpStream},
+    net::{IpAddr, SocketAddr, TcpStream},
     path::PathBuf,
     process::{Child, Command, Stdio},
     sync::{mpsc, Mutex},
@@ -15,11 +15,72 @@ fn readiness_url(line: &str) -> Result<String, String> {
         .as_u64()
         .filter(|p| (1..=65535).contains(p))
         .ok_or("invalid port")?;
-    let url = format!("http://127.0.0.1:{port}");
-    if value["ready"] != true || value["url"].as_str() != Some(url.as_str()) {
+    let raw = value["url"].as_str().ok_or("missing URL")?;
+    let url = tauri::Url::parse(raw).map_err(|e| e.to_string())?;
+    let ip: IpAddr = url
+        .host_str()
+        .ok_or("missing host")?
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse()
+        .map_err(|_| "invalid host")?;
+    if value["ready"] != true
+        || url.scheme() != "http"
+        || !ip.is_loopback()
+        || url.port_or_known_default() != Some(port as u16)
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
         return Err("invalid readiness".into());
     }
-    Ok(url)
+    Ok(raw.to_string())
+}
+
+fn readiness_instance(line: &str) -> Result<String, String> {
+    let value: serde_json::Value = serde_json::from_str(line).map_err(|e| e.to_string())?;
+    let id = value["instance_id"].as_str().ok_or("missing identity")?;
+    if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid identity".into());
+    }
+    Ok(id.to_string())
+}
+
+fn status_matches(addr: SocketAddr, expected: &str) -> bool {
+    let check = || -> io::Result<bool> {
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(300))?;
+        stream.set_read_timeout(Some(Duration::from_millis(500)))?;
+        stream.set_write_timeout(Some(Duration::from_millis(500)))?;
+        write!(
+            stream,
+            "GET /api/local/status HTTP/1.0\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+        )?;
+        let mut reader = BufReader::new(stream).take(65536);
+        let mut status = String::new();
+        reader.read_line(&mut status)?;
+        if !(status.starts_with("HTTP/1.0 200 ") || status.starts_with("HTTP/1.1 200 ")) {
+            return Ok(false);
+        }
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line)? == 0 {
+                return Ok(false);
+            }
+            if line == "\r\n" || line == "\n" {
+                break;
+            }
+        }
+        let mut body = Vec::new();
+        reader.read_to_end(&mut body)?;
+        let value: serde_json::Value = match serde_json::from_slice(&body) {
+            Ok(value) => value,
+            Err(_) => return Ok(false),
+        };
+        Ok(value["instance_id"].as_str() == Some(expected))
+    };
+    check().unwrap_or(false)
 }
 
 fn sidecar_path(app: &tauri::App) -> io::Result<PathBuf> {
@@ -88,23 +149,19 @@ fn start_sidecar(path: PathBuf) -> Result<(Sidecar, String), Box<dyn std::error:
     });
     let line = rx.recv_timeout(Duration::from_secs(15))??;
     let url = readiness_url(&line).map_err(io::Error::other)?;
-    let port: u16 = url.rsplit(':').next().ok_or("missing port")?.parse()?;
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let instance_id = readiness_instance(&line).map_err(io::Error::other)?;
+    let parsed = tauri::Url::parse(&url)?;
+    let ip: IpAddr = parsed
+        .host_str()
+        .ok_or("missing host")?
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse()?;
+    let addr = SocketAddr::new(ip, parsed.port_or_known_default().ok_or("missing port")?);
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
-        if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(300)) {
-            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-            if stream
-                .write_all(b"GET /api/local/status HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
-                .is_ok()
-            {
-                let mut status = String::new();
-                if BufReader::new(stream).read_line(&mut status).is_ok()
-                    && (status.starts_with("HTTP/1.0 200 ") || status.starts_with("HTTP/1.1 200 "))
-                {
-                    return Ok((child, url));
-                }
-            }
+        if status_matches(addr, &instance_id) {
+            return Ok((child, url));
         }
         if let Some(status) = child.0.try_wait()? {
             return Err(format!("locald exited before becoming ready: {status}").into());
@@ -146,8 +203,15 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{readiness_url, start_sidecar};
-    use std::{net::TcpListener, net::TcpStream, path::PathBuf, time::Duration};
+    use super::{readiness_instance, readiness_url, start_sidecar, status_matches};
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        net::TcpStream,
+        path::PathBuf,
+        thread,
+        time::Duration,
+    };
 
     #[test]
     fn readiness_requires_matching_loopback_url_and_valid_port() {
@@ -158,6 +222,10 @@ mod tests {
             .unwrap(),
             "http://127.0.0.1:4321"
         );
+        assert_eq!(
+            readiness_url(r#"{"ready":true,"port":4321,"url":"http://[::1]:4321"}"#).unwrap(),
+            "http://[::1]:4321"
+        );
         for value in [
             r#"{"ready":false,"port":4321,"url":"http://127.0.0.1:4321"}"#,
             r#"{"ready":true,"port":0,"url":"http://127.0.0.1:0"}"#,
@@ -166,6 +234,21 @@ mod tests {
             "not json",
         ] {
             assert!(readiness_url(value).is_err(), "{value}");
+        }
+    }
+
+    #[test]
+    fn readiness_rejects_missing_or_invalid_instance_identity() {
+        assert_eq!(
+            readiness_instance(r#"{"instance_id":"0123456789abcdef0123456789abcdef"}"#).unwrap(),
+            "0123456789abcdef0123456789abcdef"
+        );
+        for value in [
+            r#"{}"#,
+            r#"{"instance_id":"short"}"#,
+            r#"{"instance_id":"gggggggggggggggggggggggggggggggg"}"#,
+        ] {
+            assert!(readiness_instance(value).is_err());
         }
     }
 
@@ -188,5 +271,38 @@ mod tests {
         drop(sidecar);
         assert!(TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_err());
         drop(occupied);
+    }
+
+    #[test]
+    fn rejects_wrong_status_identity_even_when_http_succeeds() {
+        for (body_id, code, matches) in [
+            ("other", 200, false),
+            ("expected", 200, true),
+            ("expected", 503, false),
+        ] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                }
+                let body = format!(r#"{{"instance_id":"{body_id}"}}"#);
+                write!(
+                    stream,
+                    "HTTP/1.0 {code} Status\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .unwrap();
+            });
+            assert_eq!(status_matches(addr, "expected"), matches);
+            server.join().unwrap();
+        }
     }
 }

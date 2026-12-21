@@ -2,14 +2,18 @@ package localengine
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -47,6 +51,7 @@ type Server struct {
 	homeLast   time.Time
 	topMu      sync.Mutex
 	topFlights map[string]*topCall
+	instanceID string
 }
 
 func Start(cfg Config) (*Server, error) {
@@ -60,9 +65,20 @@ func Start(cfg Config) (*Server, error) {
 	if cfg.LocalhostOnly {
 		host = "127.0.0.1"
 	}
-	listener, err := net.Listen("tcp", net.JoinHostPort(host, port))
+	network := "tcp"
+	if host == "" || host == "0.0.0.0" {
+		network = "tcp4"
+	} else if host == "::" {
+		network = "tcp6"
+	}
+	wildcard := host == "" || (net.ParseIP(host) != nil && net.ParseIP(host).IsUnspecified())
+	var identity [16]byte
+	if _, err := rand.Read(identity[:]); err != nil {
+		return nil, err
+	}
+	listener, err := net.Listen(network, net.JoinHostPort(host, port))
 	if errors.Is(err, syscall.EADDRINUSE) {
-		listener, err = net.Listen("tcp", net.JoinHostPort(host, "0"))
+		listener, err = net.Listen(network, net.JoinHostPort(host, "0"))
 	}
 	if err != nil {
 		return nil, err
@@ -90,7 +106,7 @@ func Start(cfg Config) (*Server, error) {
 		cfg.UpstreamWS = "wss://cardmaster.plaureano.com/ws"
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &Server{cfg: cfg, listener: listener, ctx: ctx, cancel: cancel, hub: hub.NewHub(), sessions: map[string]*live.Session{}, sockets: map[*ws.Conn]bool{}}
+	s := &Server{cfg: cfg, listener: listener, ctx: ctx, cancel: cancel, hub: hub.NewHub(), sessions: map[string]*live.Session{}, sockets: map[*ws.Conn]bool{}, instanceID: hex.EncodeToString(identity[:])}
 	s.hub.SetListener(s)
 	if err := s.loadCache(); err != nil {
 		cancel()
@@ -104,8 +120,45 @@ func Start(cfg Config) (*Server, error) {
 	mux.HandleFunc("/ws", s.serveWS)
 	mux.Handle("/locales/", http.StripPrefix("/locales/", http.FileServer(http.FS(web.LocalesFS))))
 	mux.Handle("/", http.FileServer(http.FS(web.WebFS)))
-	s.http = &http.Server{Handler: mux}
-	go func() { _ = s.http.Serve(listener) }()
+	var ready atomic.Bool
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !ready.Load() && r.URL.Path != "/api/local/status" {
+			http.Error(w, "starting", http.StatusServiceUnavailable)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+	serve := func() {
+		server := &http.Server{Handler: handler}
+		ln := s.listener
+		s.http = server
+		go func() { _ = server.Serve(ln) }()
+	}
+	serve()
+	if wildcard {
+		if err := s.verifyInstance(); err != nil {
+			closeCtx, stop := context.WithTimeout(context.Background(), 2*time.Second)
+			closeErr := s.http.Shutdown(closeCtx)
+			stop()
+			if closeErr != nil {
+				cancel()
+				return nil, closeErr
+			}
+			listener, err = net.Listen(network, net.JoinHostPort(host, "0"))
+			if err != nil {
+				cancel()
+				return nil, err
+			}
+			s.listener = listener
+			serve()
+			if err := s.verifyInstance(); err != nil {
+				_ = s.http.Close()
+				cancel()
+				return nil, err
+			}
+		}
+	}
+	ready.Store(true)
 	s.startHomeRefresh(false)
 	for _, game := range []string{"king", "sueca", "bridge"} {
 		s.startTopRefresh(game)
@@ -114,6 +167,34 @@ func Start(cfg Config) (*Server, error) {
 }
 
 func (s *Server) Port() int { return s.listener.Addr().(*net.TCPAddr).Port }
+
+func (s *Server) InstanceID() string { return s.instanceID }
+
+func (s *Server) verifyInstance() error {
+	client := &http.Client{
+		Timeout:       time.Second,
+		Transport:     &http.Transport{DisableKeepAlives: true},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	resp, err := client.Get(s.URL() + "/api/local/status")
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	var status struct {
+		InstanceID string `json:"instance_id"`
+	}
+	if resp.StatusCode != http.StatusOK {
+		return errors.New("status endpoint unavailable")
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 65536)).Decode(&status); err != nil {
+		return err
+	}
+	if status.InstanceID != s.instanceID {
+		return errors.New("status identity mismatch")
+	}
+	return nil
+}
 
 func (s *Server) Close(ctx context.Context) error {
 	s.cancel()
@@ -158,7 +239,7 @@ func (s *Server) launch(fn func()) bool {
 }
 
 func (s *Server) status(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, map[string]any{"local_mode": true, "port": s.Port(), "lan_urls": s.LANURLs()})
+	writeJSON(w, map[string]any{"local_mode": true, "port": s.Port(), "lan_urls": s.LANURLs(), "instance_id": s.InstanceID()})
 }
 
 func writeJSON(w http.ResponseWriter, v any) {

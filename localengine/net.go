@@ -2,11 +2,31 @@ package localengine
 
 import (
 	"net"
+	"net/url"
 	"strings"
 )
 
+func (s *Server) URL() string {
+	addr := s.listener.Addr().(*net.TCPAddr)
+	ip := addr.IP
+	if ip.IsUnspecified() {
+		if ip.To4() != nil {
+			ip = net.IPv4(127, 0, 0, 1)
+		} else {
+			ip = net.IPv6loopback
+		}
+	}
+	host := ip.String()
+	if addr.Zone != "" {
+		host += "%" + addr.Zone
+	}
+	u := url.URL{Scheme: "http", Host: net.JoinHostPort(host, portString(addr.Port))}
+	return u.String()
+}
+
 func (s *Server) LANURLs() []string {
-	if s.cfg.LocalhostOnly || s.listener.Addr().(*net.TCPAddr).IP.IsLoopback() {
+	ip := s.listener.Addr().(*net.TCPAddr).IP
+	if s.cfg.LocalhostOnly || ip.IsLoopback() || ip.To4() == nil {
 		return nil
 	}
 	urls := []string{}

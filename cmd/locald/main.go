@@ -3,14 +3,11 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"flag"
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"syscall"
 	"time"
 
@@ -18,30 +15,13 @@ import (
 )
 
 func run() error {
-	cache, err := os.UserCacheDir()
-	if err != nil {
-		return err
-	}
 	addr := flag.String("addr", ":8765", "listen address")
 	loopback := flag.Bool("localhost-only", false, "listen only on loopback")
-	cacheDir := flag.String("cache-dir", filepath.Join(cache, "cardmaster-local"), "cache directory")
+	cacheDir := flag.String("cache-dir", "", "cache directory (defaults to the user cache)")
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if host, port, err := net.SplitHostPort(*addr); err == nil && host == "" {
-		if port != "0" && !*loopback {
-			probe, probeErr := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", port))
-			if errors.Is(probeErr, syscall.EADDRINUSE) {
-				port = "0"
-			} else if probeErr != nil {
-				return probeErr
-			} else {
-				_ = probe.Close()
-			}
-		}
-		*addr = net.JoinHostPort("0.0.0.0", port)
-	}
 	srv, err := localengine.Start(localengine.Config{Addr: *addr, LocalhostOnly: *loopback, CacheDir: *cacheDir})
 	if err != nil {
 		return err
@@ -56,11 +36,12 @@ func run() error {
 		urls = []string{}
 	}
 	ready := struct {
-		Ready   bool     `json:"ready"`
-		Port    int      `json:"port"`
-		URL     string   `json:"url"`
-		LANURLs []string `json:"lan_urls"`
-	}{true, srv.Port(), fmt.Sprintf("http://127.0.0.1:%d", srv.Port()), urls}
+		Ready      bool     `json:"ready"`
+		Port       int      `json:"port"`
+		URL        string   `json:"url"`
+		LANURLs    []string `json:"lan_urls"`
+		InstanceID string   `json:"instance_id"`
+	}{true, srv.Port(), srv.URL(), urls, srv.InstanceID()}
 	if err := json.NewEncoder(os.Stdout).Encode(ready); err != nil {
 		return err
 	}

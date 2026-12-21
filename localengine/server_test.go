@@ -104,6 +104,157 @@ func readUntil(t *testing.T, c *ws.Client, kind string) map[string]any {
 	return nil
 }
 
+func TestStatusHasUniqueInstanceID(t *testing.T) {
+	first := startTestServer(t, Config{})
+	second := startTestServer(t, Config{})
+	if len(first.InstanceID()) != 32 || first.InstanceID() == second.InstanceID() {
+		t.Fatalf("invalid instance IDs %q %q", first.InstanceID(), second.InstanceID())
+	}
+	resp, err := http.Get(urlFor(first, "/api/local/status"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var status struct {
+		InstanceID string `json:"instance_id"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&status); err != nil || status.InstanceID != first.InstanceID() {
+		t.Fatalf("status identity %q, error %v", status.InstanceID, err)
+	}
+}
+
+func TestWildcardAvoidsOccupiedLoopback(t *testing.T) {
+	occupied, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"instance_id":"other"}`)
+	})}
+	go func() { _ = other.Serve(occupied) }()
+	defer other.Close()
+	port := occupied.Addr().(*net.TCPAddr).Port
+	s := startTestServer(t, Config{Addr: fmt.Sprintf("0.0.0.0:%d", port)})
+	if s.Port() == port {
+		t.Fatalf("wildcard stole occupied loopback port %d", port)
+	}
+	resp, err := http.Get(urlFor(s, "/api/local/status"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var status struct {
+		InstanceID string `json:"instance_id"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&status); err != nil || status.InstanceID != s.InstanceID() {
+		t.Fatalf("wrong status identity %q: %v", status.InstanceID, err)
+	}
+}
+
+func TestVerifyInstanceRequiresMatchingStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		code int
+		body string
+		ok   bool
+	}{
+		{"matching", 200, `{"instance_id":"this-server"}`, true},
+		{"other", 200, `{"instance_id":"another-server"}`, false},
+		{"error", 503, `{"instance_id":"this-server"}`, false},
+		{"invalid", 200, `{`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.code)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer server.Close()
+			s := &Server{listener: server.Listener, instanceID: "this-server"}
+			err := s.verifyInstance()
+			if (err == nil) != tc.ok {
+				t.Fatalf("status validation: %v", err)
+			}
+		})
+	}
+}
+
+func TestURLMatchesBoundAddress(t *testing.T) {
+	for _, tc := range []struct {
+		name, address, host string
+	}{
+		{"loopback", "127.0.0.1:0", "127.0.0.1"},
+		{"explicit", "127.0.0.2:0", "127.0.0.2"},
+		{"wildcard", "0.0.0.0:0", "127.0.0.1"},
+		{"explicit-v6", "[::1]:0", "[::1]"},
+		{"wildcard-v6", "[::]:0", "[::1]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.name == "explicit" {
+				ln, err := net.Listen("tcp4", tc.address)
+				if err != nil {
+					t.Skipf("address unavailable: %v", err)
+				}
+				conn, err := net.DialTimeout("tcp4", ln.Addr().String(), time.Second)
+				_ = ln.Close()
+				if err != nil {
+					t.Skipf("address unreachable: %v", err)
+				}
+				_ = conn.Close()
+			}
+			if strings.Contains(tc.address, "::") {
+				ln, err := net.Listen("tcp6", "[::1]:0")
+				if err != nil {
+					t.Skipf("IPv6 unavailable: %v", err)
+				}
+				_ = ln.Close()
+			}
+			s := startTestServer(t, Config{Addr: tc.address})
+			expected := fmt.Sprintf("http://%s:%d", tc.host, s.Port())
+			if s.URL() != expected {
+				t.Fatalf("URL = %q, want %q", s.URL(), expected)
+			}
+			client := &http.Client{Timeout: time.Second, Transport: &http.Transport{Proxy: nil}}
+			resp, err := client.Get(s.URL() + "/api/local/status")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d", resp.StatusCode)
+			}
+		})
+	}
+}
+
+func TestIPv6OnlyWildcardDoesNotAdvertiseIPv4LAN(t *testing.T) {
+	ln, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("IPv6 unavailable: %v", err)
+	}
+	_ = ln.Close()
+	s := startTestServer(t, Config{Addr: "[::]:0"})
+	if got := s.LANURLs(); len(got) != 0 {
+		t.Fatalf("IPv6-only listener advertised IPv4 URLs: %v", got)
+	}
+}
+
+type addressOnlyListener struct {
+	net.Listener
+	address net.Addr
+}
+
+func (l addressOnlyListener) Addr() net.Addr { return l.address }
+
+func TestURLRetainsExplicitNonLoopbackAddress(t *testing.T) {
+	s := &Server{listener: addressOnlyListener{
+		address: &net.TCPAddr{IP: net.ParseIP("192.0.2.25"), Port: 4321},
+	}}
+	if got := s.URL(); got != "http://192.0.2.25:4321" {
+		t.Fatalf("unexpected URL: %s", got)
+	}
+}
+
 func TestStartEphemeralPortFallback(t *testing.T) {
 	occupied, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
