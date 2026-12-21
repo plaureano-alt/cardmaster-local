@@ -51,7 +51,15 @@ func (s *Server) serveWS(w http.ResponseWriter, r *http.Request) {
 	defer func() {
 		close(done)
 		if state.watching != nil {
+			room := state.watching.Room()
+			room.LockLobby()
 			state.watching.RemoveObserver(c)
+			if s.activeSession(room) == state.watching &&
+				state.watching.Phase() == live.PhaseLobby &&
+				state.watching.Observers() == 0 && !room.HasReturningOwner() {
+				s.retireRoomLocked(room)
+			}
+			room.UnlockLobby()
 		}
 		if state.room != nil && state.seat != nil {
 			state.room.LockLobby()
@@ -206,6 +214,7 @@ func (s *Server) retireRoom(code string) {
 	}
 	s.mu.Lock()
 	delete(s.sessions, code)
+	delete(s.tvRooms, code)
 	s.mu.Unlock()
 }
 
@@ -213,6 +222,7 @@ func (s *Server) retireRoomLocked(room *hub.Room) {
 	_ = s.hub.Delete(room.Code)
 	s.mu.Lock()
 	delete(s.sessions, room.Code)
+	delete(s.tvRooms, room.Code)
 	s.mu.Unlock()
 }
 
@@ -437,10 +447,13 @@ func (s *Server) observe(c *connection, room *hub.Room) {
 		return
 	}
 	_ = room.PublishRoom(func(info protocol.Room) error {
-		sess.AddObserver(c.conn)
-		c.watching = sess
 		info.Names = sess.Names()
 		send(c.conn, info)
+		if sess.Phase() != live.PhaseLobby {
+			send(c.conn, sess.PublicState())
+		}
+		sess.AddObserver(c.conn)
+		c.watching = sess
 		return nil
 	})
 }
@@ -483,21 +496,7 @@ func (s *Server) dispatchBound(c *connection, msg any) {
 		_, err = sess.SetNick(seat, m.Nick)
 	case *protocol.RoomStart:
 		fill := m.FillBots == nil || *m.FillBots
-		err = c.room.StartLobby(seat, fill)
-		if err == nil {
-			tiers := make([]string, live.Seats)
-			for _, info := range c.room.Info().Seats {
-				if info.I >= 0 && info.I < len(tiers) {
-					tiers[info.I] = info.Difficulty
-				}
-			}
-			sess.UseBotTiers(tiers)
-			_ = sess.SendRoom()
-			err = sess.BeginRandom()
-			if err == nil {
-				s.launch(func() { s.drive(sess) })
-			}
-		}
+		err = s.startRoomLocked(c.room, sess, seat, fill)
 	case *protocol.Action:
 		err = sess.HandleAction(seat, m.Move)
 		if err == nil && sess.Phase() == live.PhaseHandEnd {
@@ -529,6 +528,32 @@ func (s *Server) dispatchBound(c *connection, msg any) {
 	if err != nil {
 		failErr(c.conn, err)
 	}
+}
+
+// The caller holds the room's lobby fence through the first deal.
+func (s *Server) startRoomLocked(room *hub.Room, sess *live.Session, host int, fill bool) error {
+	var err error
+	if host < 0 {
+		err = room.StartTableWithoutHost(fill)
+	} else {
+		err = room.StartLobby(host, fill)
+	}
+	if err != nil {
+		return err
+	}
+	tiers := make([]string, live.Seats)
+	for _, info := range room.Info().Seats {
+		if info.I >= 0 && info.I < len(tiers) {
+			tiers[info.I] = info.Difficulty
+		}
+	}
+	sess.UseBotTiers(tiers)
+	_ = sess.SendRoom()
+	if err := sess.BeginRandom(); err != nil {
+		return err
+	}
+	s.launch(func() { s.drive(sess) })
+	return nil
 }
 
 func (s *Server) drive(sess *live.Session) {

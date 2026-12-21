@@ -7,11 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	mrand "math/rand"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -52,6 +54,7 @@ type Server struct {
 	closed            bool
 	bg                sync.WaitGroup
 	sessions          map[string]*live.Session
+	tvRooms           map[string]bool
 	sockets           map[*ws.Conn]bool
 	cacheMu           sync.RWMutex
 	cache             cacheData
@@ -130,7 +133,7 @@ func startWithLANIPs(cfg Config, lanIPsFn func() ([]string, error)) (*Server, er
 		cfg.LANPollInterval = 3 * time.Second
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &Server{cfg: cfg, listener: listener, ctx: ctx, cancel: cancel, hub: hub.NewHub(), sessions: map[string]*live.Session{}, sockets: map[*ws.Conn]bool{}, instanceID: hex.EncodeToString(identity[:])}
+	s := &Server{cfg: cfg, listener: listener, ctx: ctx, cancel: cancel, hub: hub.NewHub(), sessions: map[string]*live.Session{}, tvRooms: map[string]bool{}, sockets: map[*ws.Conn]bool{}, instanceID: hex.EncodeToString(identity[:])}
 	s.hub.SetListener(s)
 	if err := s.loadCache(); err != nil {
 		cancel()
@@ -139,6 +142,8 @@ func startWithLANIPs(cfg Config, lanIPsFn func() ([]string, error)) (*Server, er
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/local/status", s.status)
+	mux.HandleFunc("/api/local/tv-room", s.createTVRoom)
+	mux.HandleFunc("/api/local/tv-room/", s.startTVRoom)
 	mux.HandleFunc("/api/home", s.home)
 	mux.HandleFunc("/magazine-asset/", s.asset)
 	mux.HandleFunc("/ws", s.serveWS)
@@ -189,6 +194,8 @@ func startWithLANIPs(cfg Config, lanIPsFn func() ([]string, error)) (*Server, er
 func (s *Server) Port() int { return s.listener.Addr().(*net.TCPAddr).Port }
 
 func (s *Server) InstanceID() string { return s.instanceID }
+
+func (s *Server) ActiveRooms() int { return s.activeRoomCount() }
 
 func (s *Server) pollLAN() {
 	ticks := s.cfg.lanPollTicks
@@ -292,6 +299,88 @@ func (s *Server) launch(fn func()) bool {
 
 func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{"local_mode": true, "port": s.Port(), "lan_urls": s.LANURLs(), "instance_id": s.InstanceID(), "active_rooms": s.activeRoomCount()})
+}
+
+func (s *Server) createTVRoom(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var input struct {
+		Game string `json:"game"`
+	}
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+	if err := decoder.Decode(&input); err != nil || !knownGame(input.Game) {
+		http.Error(w, "invalid game", http.StatusBadRequest)
+		return
+	}
+	if err := decoder.Decode(new(any)); err != io.EOF {
+		http.Error(w, "invalid request", http.StatusBadRequest)
+		return
+	}
+	room, err := s.hub.Create(input.Game)
+	if err != nil {
+		http.Error(w, "room unavailable", http.StatusInternalServerError)
+		return
+	}
+	if err := room.ConfigureLobby(live.Seats, "", false, 0); err != nil {
+		s.retireRoom(room.Code)
+		http.Error(w, "room unavailable", http.StatusInternalServerError)
+		return
+	}
+	sess := live.NewWithSource(room, mrand.NewSource(time.Now().UnixNano()))
+	sess.DelegateRescueDrive()
+	sess.EnableObserverState()
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		s.retireRoom(room.Code)
+		http.Error(w, "server closed", http.StatusServiceUnavailable)
+		return
+	}
+	s.sessions[room.Code] = sess
+	s.tvRooms[room.Code] = true
+	s.mu.Unlock()
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusCreated)
+	writeJSON(w, map[string]any{"code": room.Code, "game": input.Game})
+}
+
+func (s *Server) startTVRoom(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	path := strings.TrimPrefix(r.URL.Path, "/api/local/tv-room/")
+	code, suffix, ok := strings.Cut(path, "/")
+	if !ok || suffix != "start" {
+		http.NotFound(w, r)
+		return
+	}
+	room, err := s.hub.Room(code)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	room.LockLobby()
+	defer room.UnlockLobby()
+	s.mu.Lock()
+	tv := s.tvRooms[code]
+	s.mu.Unlock()
+	sess := s.activeSession(room)
+	if !tv || sess == nil {
+		http.NotFound(w, r)
+		return
+	}
+	if sess.Phase() != live.PhaseLobby {
+		http.Error(w, "room cannot start", http.StatusConflict)
+		return
+	}
+	if err := s.startRoomLocked(room, sess, -1, true); err != nil {
+		http.Error(w, "room cannot start", http.StatusConflict)
+		return
+	}
+	writeJSON(w, map[string]any{"started": true, "code": code})
 }
 
 func writeJSON(w http.ResponseWriter, v any) {

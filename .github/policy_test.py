@@ -28,6 +28,12 @@ class PolicyTests(unittest.TestCase):
     def test_valid_tree(self):
         self.check(True)
 
+    def test_mobile_is_an_allowed_root(self):
+        (self.root / "mobile").mkdir()
+        self.check(True)
+        (self.root / "unexpected").mkdir()
+        self.check(False)
+
     def test_release_workflow_builds_macos_universal_sidecar_and_bundle(self):
         workflow = Path(__file__).with_name("workflows").joinpath("release.yml").read_text()
         for required in ("universal-apple-darwin", "aarch64-apple-darwin", "x86_64-apple-darwin",
@@ -43,6 +49,14 @@ class PolicyTests(unittest.TestCase):
 
     def test_rejects_indented_dependency_directives(self):
         (self.root / "go.mod").write_text("module sample\n  require example.test/name v1.0.0\n")
+        self.check(False)
+
+    def test_mobile_module_may_have_dependencies(self):
+        module = self.root / "mobile" / "androidbind" / "go.mod"
+        module.parent.mkdir(parents=True)
+        module.write_text("module sample/mobile\n\ngo 1.26.0\nrequire example.test/name v1.0.0\n")
+        self.check(True)
+        (self.root / "go.mod").write_text("module sample\nrequire example.test/name v1.0.0\n")
         self.check(False)
 
     def test_rejects_missing_required_client_file(self):
@@ -109,6 +123,42 @@ class PolicyTests(unittest.TestCase):
                 path.write_text(MARKER)
                 self.check(False)
                 path.unlink()
+
+    def test_mobile_sources_are_scanned_but_build_outputs_are_not(self):
+        for name in ("mobile/androidbind/bind.go", "mobile/android/app/src/config.json",
+                     "mobile/android/app/src/utility.py"):
+            with self.subTest(name=name):
+                path = self.root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(MARKER)
+                self.check(False)
+                path.unlink()
+        for name in ("mobile/android/.gradle/cache/source.go",
+                     "mobile/android/build/generated.go",
+                     "mobile/android/app/build/generated.go"):
+            with self.subTest(name=name):
+                path = self.root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(MARKER)
+                self.check(True)
+
+    def test_mobile_links_cannot_hide_sources(self):
+        mobile = self.root / "mobile"
+        mobile.symlink_to(self.root / "client", target_is_directory=True)
+        self.check(False)
+        mobile.unlink()
+        nested = mobile / "android" / "app" / "src"
+        nested.mkdir(parents=True)
+        (nested / "linked").symlink_to(self.root / "client", target_is_directory=True)
+        self.check(False)
+
+    def test_mobile_archives_are_not_scanned_as_text(self):
+        for name in ("mobile/android/app/libs/local.aar",
+                     "mobile/android/gradle/wrapper/gradle-wrapper.jar"):
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(MARKER)
+        self.check(True)
 
 
 if __name__ == "__main__":
