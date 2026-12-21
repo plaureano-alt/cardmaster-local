@@ -26,7 +26,8 @@ class MainActivity : Activity() {
     private var bound = false
     private var engine: LocalEngineService.EngineBinder? = null
     private var currentPort = 0
-    private val activityState = ActivityEngineState()
+    private val startRequestId = LocalEngineService.nextStartRequestId()
+    private val activityState = ActivityEngineState(startRequestId)
     private var shownError: EngineStatus? = null
     private val engineListener: (EngineSnapshot) -> Unit = { state ->
         when (activityState.onUpdate(state)) {
@@ -89,6 +90,7 @@ class MainActivity : Activity() {
         setContentView(webView)
         webView.requestFocus()
         val serviceIntent = Intent(this, LocalEngineService::class.java)
+            .putExtra(LocalEngineService.EXTRA_START_REQUEST, startRequestId)
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 startForegroundService(serviceIntent)
@@ -156,7 +158,6 @@ class MainActivity : Activity() {
             AlertDialog.Builder(this).setTitle(R.string.exit_title)
                 .setMessage(R.string.exit_message)
                 .setPositiveButton(R.string.stop_and_exit) { _, _ ->
-                    activityState.requestStop()
                     try {
                         LocalEngineService.requestStop(this)
                     } catch (_: RuntimeException) {

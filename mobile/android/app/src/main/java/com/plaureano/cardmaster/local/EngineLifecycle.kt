@@ -3,6 +3,7 @@ package com.plaureano.cardmaster.local
 internal interface EngineBackend {
     fun start(): Int
     fun port(): Int
+    fun healthy(port: Int): Boolean
     fun stop()
 }
 
@@ -11,7 +12,9 @@ internal enum class EngineStatus { STARTING, RUNNING, STOPPING, STOPPED, START_F
 internal data class EngineSnapshot(
     val status: EngineStatus,
     val port: Int,
-    val failure: Throwable? = null
+    val failure: Throwable? = null,
+    val startRequestId: Long = 0,
+    val generation: Long = 0
 )
 
 /**
@@ -30,11 +33,13 @@ internal class EngineLifecycle(
 
     @Synchronized fun snapshot(): EngineSnapshot = state
 
-    fun start() {
+    fun start(requestId: Long = 0) {
         val token = synchronized(this) {
             desiredRunning = true
             generation++
-            state = EngineSnapshot(EngineStatus.STARTING, state.port)
+            state = EngineSnapshot(
+                EngineStatus.STARTING, state.port, startRequestId = requestId, generation = generation
+            )
             generation
         }
         onChange()
@@ -42,13 +47,23 @@ internal class EngineLifecycle(
             if (!isCurrent(token, true)) return@execute
             try {
                 val existing = engine.port()
-                val port = if (existing > 0) existing else engine.start()
+                val port = if (existing > 0 && engine.healthy(existing)) existing else {
+                    if (existing > 0) {
+                        try {
+                            engine.stop()
+                        } catch (failure: Exception) {
+                            onFailure(failure)
+                        }
+                        check(engine.port() == 0) { "Unhealthy engine could not be released" }
+                    }
+                    engine.start()
+                }
                 check(port > 0) { "Engine did not return a port" }
                 complete(token, true, EngineSnapshot(EngineStatus.RUNNING, port))
             } catch (failure: Exception) {
                 onFailure(failure)
                 val port = observedPort()
-                val result = if (port > 0) EngineSnapshot(EngineStatus.RUNNING, port)
+                val result = if (port > 0 && isHealthy(port)) EngineSnapshot(EngineStatus.RUNNING, port)
                     else EngineSnapshot(EngineStatus.START_FAILED, 0, failure)
                 complete(token, true, result)
             }
@@ -59,7 +74,7 @@ internal class EngineLifecycle(
         val token = synchronized(this) {
             desiredRunning = false
             generation++
-            state = EngineSnapshot(EngineStatus.STOPPING, state.port)
+            state = state.copy(status = EngineStatus.STOPPING, failure = null, generation = generation)
             generation
         }
         onChange()
@@ -70,7 +85,7 @@ internal class EngineLifecycle(
                 complete(token, false, EngineSnapshot(EngineStatus.STOPPED, 0))
             } catch (failure: Exception) {
                 onFailure(failure)
-                val port = observedPort().takeIf { it > 0 } ?: snapshot().port
+                val port = observedPort()
                 complete(token, false, EngineSnapshot(EngineStatus.STOP_FAILED, port, failure))
             }
         }
@@ -82,7 +97,7 @@ internal class EngineLifecycle(
     private fun complete(token: Long, running: Boolean, result: EngineSnapshot) {
         val accepted = synchronized(this) {
             if (generation != token || desiredRunning != running) false else {
-                state = result
+                state = result.copy(startRequestId = state.startRequestId, generation = state.generation)
                 true
             }
         }
@@ -95,29 +110,27 @@ internal class EngineLifecycle(
         onFailure(failure)
         snapshot().port
     }
+
+    private fun isHealthy(port: Int): Boolean = try {
+        engine.healthy(port)
+    } catch (failure: Exception) {
+        onFailure(failure)
+        false
+    }
 }
 
 internal enum class ActivityEngineAction { WAIT, READY, FINISH, START_ERROR, STOP_ERROR }
 
-internal class ActivityEngineState {
-    private var awaitingStart = true
-    private var stopRequested = false
-
-    fun requestStop() {
-        stopRequested = true
-    }
-
-    fun onUpdate(snapshot: EngineSnapshot): ActivityEngineAction = when (snapshot.status) {
-        EngineStatus.STARTING, EngineStatus.STOPPING -> ActivityEngineAction.WAIT
-        EngineStatus.RUNNING -> {
-            awaitingStart = false
-            stopRequested = false
-            ActivityEngineAction.READY
+internal class ActivityEngineState(private val requestedStartId: Long) {
+    fun onUpdate(snapshot: EngineSnapshot): ActivityEngineAction {
+        // Stops retain the ID of the most recent start; an older ID predates this activity.
+        if (snapshot.startRequestId < requestedStartId) return ActivityEngineAction.WAIT
+        return when (snapshot.status) {
+            EngineStatus.STARTING, EngineStatus.STOPPING -> ActivityEngineAction.WAIT
+            EngineStatus.RUNNING -> ActivityEngineAction.READY
+            EngineStatus.STOPPED -> ActivityEngineAction.FINISH
+            EngineStatus.START_FAILED -> ActivityEngineAction.START_ERROR
+            EngineStatus.STOP_FAILED -> ActivityEngineAction.STOP_ERROR
         }
-        EngineStatus.STOPPED ->
-            if (awaitingStart && !stopRequested) ActivityEngineAction.WAIT else ActivityEngineAction.FINISH
-        EngineStatus.START_FAILED -> ActivityEngineAction.START_ERROR
-        EngineStatus.STOP_FAILED ->
-            if (awaitingStart && !stopRequested) ActivityEngineAction.WAIT else ActivityEngineAction.STOP_ERROR
     }
 }

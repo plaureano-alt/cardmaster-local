@@ -16,13 +16,18 @@ import android.os.Looper
 import android.util.Log
 import androidbind.Androidbind
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 
 class LocalEngineService : Service() {
     companion object {
         const val ACTION_STOP = "com.plaureano.cardmaster.local.STOP"
+        const val EXTRA_START_REQUEST = "com.plaureano.cardmaster.local.START_REQUEST"
         private const val CHANNEL = "local_game"
         private const val NOTIF_ID = 1
         private val executor = Executors.newSingleThreadExecutor()
+        private val requestSequence = AtomicLong()
+
+        fun nextStartRequestId(): Long = requestSequence.incrementAndGet()
 
         fun requestStop(context: Context) {
             context.startService(Intent(context, LocalEngineService::class.java).setAction(ACTION_STOP))
@@ -51,6 +56,8 @@ class LocalEngineService : Service() {
             override fun start(): Int =
                 Androidbind.start(filesDir.resolve("cache").absolutePath, false).toInt()
             override fun port(): Int = Androidbind.port().toInt()
+            override fun healthy(port: Int): Boolean =
+                Androidbind.port().toInt() == port && Androidbind.healthy()
             override fun stop() = Androidbind.stop()
         },
         { work -> executor.execute(work) },
@@ -80,7 +87,12 @@ class LocalEngineService : Service() {
         } else {
             stopStartId = null
             promote()
-            lifecycle.start()
+            val requestId = if (intent?.hasExtra(EXTRA_START_REQUEST) == true) {
+                intent.getLongExtra(EXTRA_START_REQUEST, 0)
+            } else {
+                lifecycle.snapshot().startRequestId
+            }
+            lifecycle.start(requestId)
         }
         return START_NOT_STICKY
     }

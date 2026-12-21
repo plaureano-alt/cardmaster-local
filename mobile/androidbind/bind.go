@@ -4,6 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"net"
+	"net/http"
+	"strconv"
 	"sync"
 	"time"
 
@@ -14,6 +18,7 @@ var (
 	mu         sync.Mutex
 	server     *localengine.Server
 	startLocal = localengine.Start
+	closeLocal = (*localengine.Server).Close
 )
 
 func Start(cacheDir string, localhostOnly bool) (int, error) {
@@ -41,6 +46,37 @@ func Port() int {
 		return 0
 	}
 	return server.Port()
+}
+
+// Healthy verifies that the retained server, rather than another listener,
+// is responding on its loopback port.
+func Healthy() bool {
+	mu.Lock()
+	defer mu.Unlock()
+	if server == nil {
+		return false
+	}
+	client := &http.Client{
+		Timeout:   time.Second,
+		Transport: &http.Transport{DisableKeepAlives: true},
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	address := net.JoinHostPort("127.0.0.1", strconv.Itoa(server.Port()))
+	resp, err := client.Get("http://" + address + "/api/local/status")
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	var status struct {
+		LocalMode  bool   `json:"local_mode"`
+		Port       int    `json:"port"`
+		InstanceID string `json:"instance_id"`
+	}
+	return resp.StatusCode == http.StatusOK &&
+		json.NewDecoder(io.LimitReader(resp.Body, 65536)).Decode(&status) == nil &&
+		status.LocalMode && status.Port == server.Port() && status.InstanceID == server.InstanceID()
 }
 
 func LANURLsJSON() string {
@@ -80,9 +116,7 @@ func Stop() error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	err := server.Close(ctx)
-	if err == nil {
-		server = nil
-	}
+	err := closeLocal(server, ctx)
+	server = nil
 	return err
 }
