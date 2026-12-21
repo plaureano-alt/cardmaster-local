@@ -133,7 +133,7 @@ func (s *Server) loadCache() error {
 }
 
 func isCacheAsset(name string) bool {
-	return validAssetName(name)
+	return validAssetName(name) && strings.HasSuffix(name, ".jpg")
 }
 
 func cleanTemps(dir string) error {

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -16,12 +17,13 @@ import (
 )
 
 type connection struct {
-	conn     *ws.Conn
-	room     *hub.Room
-	seat     *hub.Seat
-	watching *live.Session
-	taken    bool
-	boards   [3]atomic.Bool
+	conn        *ws.Conn
+	room        *hub.Room
+	seat        *hub.Seat
+	watching    *live.Session
+	taken       bool
+	boards      [3]atomic.Bool
+	boardWrites [3]sync.Mutex
 }
 
 func (s *Server) serveWS(w http.ResponseWriter, r *http.Request) {
@@ -99,8 +101,19 @@ func (s *Server) serveWS(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			if !s.launch(func() {
-				defer slot.Store(false)
-				s.replyLeaderboard(c, game, done)
+				board, ok := s.leaderboardForReply(game, done)
+				// Keep at most one following worker waiting on a slow socket.
+				state.boardWrites[index].Lock()
+				defer state.boardWrites[index].Unlock()
+				slot.Store(false)
+				if ok {
+					select {
+					case <-done:
+					case <-s.ctx.Done():
+					default:
+						send(c, board)
+					}
+				}
 			}) {
 				slot.Store(false)
 			}
@@ -137,20 +150,13 @@ func failErr(c *ws.Conn, err error) {
 
 func knownGame(game string) bool { return game == "king" || game == "sueca" || game == "bridge" }
 
-func (s *Server) replyLeaderboard(conn *ws.Conn, game string, done <-chan struct{}) {
+func (s *Server) leaderboardForReply(game string, done <-chan struct{}) (protocol.Leaderboard, bool) {
 	select {
 	case <-done:
-		return
+		return protocol.Leaderboard{}, false
 	case <-s.ctx.Done():
-		return
+		return protocol.Leaderboard{}, false
 	default:
-	}
-	if game == "" {
-		game = "king"
-	}
-	if !knownGame(game) {
-		fail(conn, protocol.ErrCodeUnknownType)
-		return
 	}
 	call := s.startTopRefresh(game)
 	timer := time.NewTimer(3 * time.Second)
@@ -163,9 +169,9 @@ func (s *Server) replyLeaderboard(conn *ws.Conn, game string, done <-chan struct
 		}
 	case <-timer.C:
 	case <-done:
-		return
+		return protocol.Leaderboard{}, false
 	case <-s.ctx.Done():
-		return
+		return protocol.Leaderboard{}, false
 	}
 	s.cacheMu.RLock()
 	board := s.cache.Top10[game]
@@ -175,12 +181,7 @@ func (s *Server) replyLeaderboard(conn *ws.Conn, game string, done <-chan struct
 	}
 	board.Rows = append([]protocol.LeaderboardEntry{}, board.Rows...)
 	board.Game = game
-	select {
-	case <-done:
-	case <-s.ctx.Done():
-	default:
-		send(conn, board)
-	}
+	return board, true
 }
 
 func (s *Server) session(code string) *live.Session {

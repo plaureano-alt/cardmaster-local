@@ -1,6 +1,7 @@
 package localengine
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/x509"
@@ -12,6 +13,7 @@ import (
 	"image/png"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1010,6 +1012,147 @@ func TestFailedRefreshPreservesUnrelatedImages(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join(dir, "cache.json"))
 	if err != nil || string(data) != old {
 		t.Fatalf("uncommittable refresh changed cache: %v", err)
+	}
+}
+
+func TestRefreshPreservesUnownedHashNamedImages(t *testing.T) {
+	dir := t.TempDir()
+	assets := filepath.Join(dir, "assets")
+	if err := os.Mkdir(assets, 0700); err != nil {
+		t.Fatal(err)
+	}
+	png := filepath.Join(assets, strings.Repeat("a", 64)+".png")
+	jpg := filepath.Join(assets, strings.Repeat("b", 64)+".jpg")
+	for _, path := range []string{png, jpg} {
+		if err := os.WriteFile(path, []byte("preserve"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"title":"refreshed"}`)
+	}))
+	defer upstream.Close()
+	s := startTestServer(t, Config{CacheDir: dir, UpstreamOrigin: upstream.URL})
+	s.refreshHome()
+	if data, err := os.ReadFile(png); err != nil || string(data) != "preserve" {
+		t.Fatalf("unowned PNG changed: %q (%v)", data, err)
+	}
+	if _, err := os.Stat(jpg); !os.IsNotExist(err) {
+		t.Fatalf("unreferenced generated JPEG not pruned: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "cache.json"))
+	if err != nil || !strings.Contains(string(data), "refreshed") {
+		t.Fatalf("refresh was not committed: %s (%v)", data, err)
+	}
+}
+
+// heldLeaderboardWriter delays completion of the first leaderboard socket write
+// after its bytes have reached the client.
+type heldLeaderboardWriter struct {
+	net.Conn
+	held    atomic.Bool
+	flushed chan struct{}
+	release chan struct{}
+}
+
+func (c *heldLeaderboardWriter) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if err == nil && bytes.Contains(p, []byte(`"t":"leaderboard"`)) && c.held.CompareAndSwap(false, true) {
+		close(c.flushed)
+		<-c.release
+	}
+	return n, err
+}
+
+type heldHijacker struct {
+	http.ResponseWriter
+	flushed chan struct{}
+	release chan struct{}
+}
+
+func (w *heldHijacker) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, rw, err := w.ResponseWriter.(http.Hijacker).Hijack()
+	if err != nil {
+		return nil, nil, err
+	}
+	held := &heldLeaderboardWriter{Conn: conn, flushed: w.flushed, release: w.release}
+	return held, bufio.NewReadWriter(rw.Reader, bufio.NewWriter(held)), nil
+}
+
+func TestLeaderboardImmediateFollowUpAfterResponse(t *testing.T) {
+	arrived := make(chan string, 128)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := ws.Upgrade(w, r)
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		_, raw, err := c.ReadMessage()
+		if err != nil {
+			return
+		}
+		msg, err := protocol.Decode(raw)
+		if err != nil {
+			return
+		}
+		req, ok := msg.(*protocol.ReqLeaderboard)
+		if !ok {
+			return
+		}
+		arrived <- req.Game
+		answer, _ := protocol.Encode(protocol.Leaderboard{Game: req.Game, Rows: []protocol.LeaderboardEntry{}})
+		_ = c.WriteText(answer)
+	}))
+	defer upstream.Close()
+	s := startTestServer(t, Config{UpstreamWS: "ws" + strings.TrimPrefix(upstream.URL, "http")})
+	<-s.startTopRefresh("king").done
+	for len(arrived) > 0 {
+		<-arrived
+	}
+
+	flushed, release := make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.serveWS(&heldHijacker{ResponseWriter: w, flushed: flushed, release: release}, r)
+	}))
+	defer server.Close()
+	defer releaseOnce.Do(func() { close(release) })
+	c, err := ws.Dial(server.URL + "/ws")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	request := `{"v":0,"t":"req_leaderboard","game":"king"}`
+	sendTest(t, c, request)
+	if board := readUntil(t, c, "leaderboard"); board["game"] != "king" {
+		t.Fatalf("unexpected first board: %v", board)
+	}
+	<-flushed
+	sendTest(t, c, request)
+	// The first response is already visible, but its socket write has not
+	// returned. A new upstream request proves the follow-up was accepted.
+	kingRequests := 0
+	deadline := time.After(2 * time.Second)
+	for kingRequests < 2 {
+		select {
+		case game := <-arrived:
+			if game == "king" {
+				kingRequests++
+			}
+		case <-deadline:
+			t.Fatalf("follow-up dropped before socket write returned; saw %d requests", kingRequests)
+		}
+	}
+	releaseOnce.Do(func() { close(release) })
+	if board := readUntil(t, c, "leaderboard"); board["game"] != "king" {
+		t.Fatalf("unexpected follow-up board: %v", board)
+	}
+	for i := 0; i < 20; i++ {
+		sendTest(t, c, request)
+		if board := readUntil(t, c, "leaderboard"); board["game"] != "king" {
+			t.Fatalf("round trip %d: %v", i, board)
+		}
 	}
 }
 
