@@ -406,6 +406,106 @@ func TestLANBackgroundBindsNewInterfaceWhileIdle(t *testing.T) {
 	}
 }
 
+func TestStartRecoversFromInitialLANDiscoveryFailure(t *testing.T) {
+	addresses, err := candidateLANAddresses()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(addresses) == 0 {
+		t.Skip("no LAN address available for interface simulation")
+	}
+	address := addresses[0]
+	calls := 0
+	lookup := func() ([]string, error) {
+		calls++
+		if calls == 1 {
+			return nil, fmt.Errorf("synthetic interface lookup failure")
+		}
+		return []string{address}, nil
+	}
+	s, err := startWithLANIPs(Config{
+		Addr: ":0", CacheDir: t.TempDir(), LANPollInterval: time.Second,
+		UpstreamOrigin: "http://127.0.0.1:1", UpstreamWS: "ws://127.0.0.1:1/ws",
+	}, lookup)
+	if err != nil {
+		t.Fatalf("solo startup failed after LAN discovery error: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := s.Close(ctx); err != nil {
+			t.Errorf("close: %v", err)
+		}
+	})
+	if got := s.LANURLs(); len(got) != 0 {
+		t.Fatalf("unknown interfaces advertised at startup: %v", got)
+	}
+	client := &http.Client{Timeout: time.Second, Transport: &http.Transport{Proxy: nil}}
+	resp, err := client.Get(urlFor(s, "/"))
+	if err != nil {
+		t.Fatalf("loopback unavailable: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("loopback status = %d", resp.StatusCode)
+	}
+
+	// Observe the listener without invoking LANURLs, which may reconcile on demand.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		s.lanMu.Lock()
+		listener := s.lanListeners[address]
+		s.lanMu.Unlock()
+		if listener != nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("background reconciliation did not recover")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	want := "http://" + net.JoinHostPort(address, fmt.Sprint(s.Port()))
+	if got := s.LANURLs(); len(got) != 1 || got[0] != want {
+		t.Fatalf("recovered LAN URLs = %v, want %s", got, want)
+	}
+	other, err := net.Listen("tcp4", strings.TrimPrefix(want, "http://"))
+	if err == nil {
+		_ = other.Close()
+		t.Fatal("recovered LAN address was not exclusively bound")
+	}
+}
+
+func TestStartKeepsLoopbackAfterLANPermissionDenial(t *testing.T) {
+	s, err := startWithLANIPs(Config{
+		Addr: ":0", CacheDir: t.TempDir(), LANPollInterval: 20 * time.Millisecond,
+		UpstreamOrigin: "http://127.0.0.1:1", UpstreamWS: "ws://127.0.0.1:1/ws",
+	}, func() ([]string, error) {
+		return nil, fmt.Errorf("synthetic interface denial: %w", os.ErrPermission)
+	})
+	if err != nil {
+		t.Fatalf("solo startup failed after LAN permission denial: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := s.Close(ctx); err != nil {
+			t.Errorf("close: %v", err)
+		}
+	})
+	if got := s.LANURLs(); len(got) != 0 {
+		t.Fatalf("permission-denied interfaces advertised: %v", got)
+	}
+	client := &http.Client{Timeout: time.Second, Transport: &http.Transport{Proxy: nil}}
+	resp, err := client.Get(urlFor(s, "/"))
+	if err != nil {
+		t.Fatalf("loopback unavailable: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("loopback status = %d", resp.StatusCode)
+	}
+}
+
 func TestLANBackgroundStopsAtShutdown(t *testing.T) {
 	s := startTestServer(t, Config{Addr: ":0", LANPollInterval: 10 * time.Millisecond})
 	calls := make(chan struct{}, 16)

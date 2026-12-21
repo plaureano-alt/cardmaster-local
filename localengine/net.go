@@ -39,6 +39,11 @@ func (s *Server) LANURLs() []string {
 		return nil
 	}
 	if s.lanDynamic {
+		// Let the background poll retry an unknown initial discovery rather than
+		// treating status requests during startup as a successful discovery.
+		if s.lanInitialUnknown {
+			return nil
+		}
 		if err := s.syncLANLocked(); err != nil {
 			return nil
 		}
@@ -69,6 +74,7 @@ func (s *Server) syncLANLocked() error {
 		return err
 	}
 	s.lanLastError = ""
+	s.lanInitialUnknown = false
 	return nil
 }
 

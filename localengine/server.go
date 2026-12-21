@@ -32,36 +32,41 @@ type Config struct {
 }
 
 type Server struct {
-	cfg          Config
-	listener     net.Listener
-	lanMu        sync.Mutex
-	lanListeners map[string]net.Listener
-	lanIPsFn     func() ([]string, error)
-	lanDynamic   bool
-	lanClosed    bool
-	lanDenied    error
-	lanLastError string
-	http         *http.Server
-	cancel       context.CancelFunc
-	ctx          context.Context
-	hub          *hub.Hub
-	mu           sync.Mutex
-	closed       bool
-	bg           sync.WaitGroup
-	sessions     map[string]*live.Session
-	sockets      map[*ws.Conn]bool
-	cacheMu      sync.RWMutex
-	cache        cacheData
-	refresh      sync.Mutex
-	homeMu       sync.Mutex
-	homeFlight   chan struct{}
-	homeLast     time.Time
-	topMu        sync.Mutex
-	topFlights   map[string]*topCall
-	instanceID   string
+	cfg               Config
+	listener          net.Listener
+	lanMu             sync.Mutex
+	lanListeners      map[string]net.Listener
+	lanIPsFn          func() ([]string, error)
+	lanDynamic        bool
+	lanClosed         bool
+	lanDenied         error
+	lanLastError      string
+	lanInitialUnknown bool
+	http              *http.Server
+	cancel            context.CancelFunc
+	ctx               context.Context
+	hub               *hub.Hub
+	mu                sync.Mutex
+	closed            bool
+	bg                sync.WaitGroup
+	sessions          map[string]*live.Session
+	sockets           map[*ws.Conn]bool
+	cacheMu           sync.RWMutex
+	cache             cacheData
+	refresh           sync.Mutex
+	homeMu            sync.Mutex
+	homeFlight        chan struct{}
+	homeLast          time.Time
+	topMu             sync.Mutex
+	topFlights        map[string]*topCall
+	instanceID        string
 }
 
 func Start(cfg Config) (*Server, error) {
+	return startWithLANIPs(cfg, candidateLANAddresses)
+}
+
+func startWithLANIPs(cfg Config, lanIPsFn func() ([]string, error)) (*Server, error) {
 	if cfg.Addr == "" {
 		cfg.Addr = ":8765"
 	}
@@ -147,7 +152,7 @@ func Start(cfg Config) (*Server, error) {
 	})
 	s.http = &http.Server{Handler: handler}
 	s.lanDynamic = wildcard && !cfg.LocalhostOnly && !ipv6Wildcard
-	s.lanIPsFn = candidateLANAddresses
+	s.lanIPsFn = lanIPsFn
 	s.lanListeners = make(map[string]net.Listener)
 	abort := func() {
 		ctx, stop := context.WithTimeout(context.Background(), 2*time.Second)
@@ -159,12 +164,8 @@ func Start(cfg Config) (*Server, error) {
 	go func() { _ = s.http.Serve(s.listener) }()
 	if s.lanDynamic {
 		s.lanMu.Lock()
-		err := s.reconcileLANLocked()
+		s.lanInitialUnknown = s.syncLANLocked() != nil
 		s.lanMu.Unlock()
-		if err != nil {
-			abort()
-			return nil, err
-		}
 	}
 	if wildcard {
 		if err := s.verifyInstance(); err != nil {
