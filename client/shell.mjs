@@ -438,9 +438,10 @@ export function mountShell(ctx) {
             : C.T('home.decay', { rate: Number(r.daily_decay).toFixed(2), p: Math.round(Number(r.rate) * 100) }));
           return `<button class="home-rank ${game}" type="button" data-act="top10" data-game="${game}"><b>${labels[i]} ${icons[i]}</b><strong>${ranked && r.rank ? `#${esc(r.rank)}` : esc(C.T('home.unranked'))}</strong>${ranked ? `<span>${esc(Number(r.rating).toFixed(2))}</span><small class="${r.frozen ? 'home-safe' : ''}">${esc(status)}</small>` : ''}</button>`;
         }).join('')}</div><p class="home-recovery">${esc(C.T('home.recovery'))}</p>` + article(homeData?.profile, true)) : '';
-      const tvMenu = isTVMode() ? `<button class="btn big" type="button" data-act="tv-table"${S.tvPending ? ' aria-disabled="true"' : ''}>${esc(C.T('loc.tv_mode_btn'))}</button>`
+      const tvDisabled = S.tvPending || S.quickPlayPending || C.client.pending;
+      const tvMenu = isTVMode() ? `<button class="btn big" type="button" data-act="tv-table"${tvDisabled ? ' aria-disabled="true"' : ''}>${esc(C.T('loc.tv_mode_btn'))}</button>`
         + (S.tvSelect ? `<p>${esc(C.T('loc.tv_mode_hint'))}</p><div class="home-quick-play">${['king', 'sueca', 'bridge'].map((game) =>
-          `<button class="btn big" type="button" data-act="tv-game" data-game="${game}"${S.tvPending ? ' aria-disabled="true"' : ''}>${esc(game[0].toUpperCase() + game.slice(1))}</button>`).join('')}</div>` : '') : '';
+          `<button class="btn big" type="button" data-act="tv-game" data-game="${game}"${tvDisabled ? ' aria-disabled="true"' : ''}>${esc(game[0].toUpperCase() + game.slice(1))}</button>`).join('')}</div>` : '') : '';
       const menu = panel(`<nav class="home-menu">${tvMenu}${HOME_MENU.map(({ action, key }, i) =>
         `<button class="btn big${i ? ' ghost' : ''}" type="button" data-act="${action}">${esc(C.T(key))}</button>`,
       ).join('')}</nav>` + (!accountState.account ? `<div class="home-quick-play">${['sueca', 'king'].map((game) =>
@@ -1573,6 +1574,7 @@ export function mountShell(ctx) {
     }
     S.quickPlayPending = game;
     if (!createRoom(game)) S.quickPlayPending = null;
+    if (isTVMode() && S.screen === 'home') renderTVCreate(game);
   }
 
   function createRoom(game = 'king', extra = null) {
@@ -1907,8 +1909,8 @@ export function mountShell(ctx) {
    * @param {{code?: string}} msg
    */
   function onError(msg) {
-    if (S.tvFailed && msg?.why !== 'bot_driver_failed') return;
     S.quickPlayPending = null;
+    if (S.tvFailed && msg?.why !== 'bot_driver_failed') return;
     S.pendingPlayAs = null;
     S.pendingTableName = null;
     if (S.botPicker?.pending) {
@@ -2098,6 +2100,11 @@ export function mountShell(ctx) {
     target?.focus();
   });
   C.client.on('close', () => {
+    if (C.client.seat === null && S.quickPlayPending) {
+      S.quickPlayPending = null;
+      if (C.client.pending?.t === 'room_create') C.client.pending = null;
+      if (S.screen === 'home') renderTVCreate();
+    }
     if (S.tvObserving && !S.leaving) {
       leaveRoom({ skipLeave: true, skipConfirm: true });
       S.notice = C.T('err.generic');
