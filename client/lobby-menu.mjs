@@ -30,7 +30,7 @@ export function leaveReset() {
 }
 
 const ERROR_CODES = new Set([
-  'already_in_room', 'bad_name', 'bad_code', 'no_room', 'not_host',
+  'already_in_room', 'bad_name', 'bad_code', 'generic', 'no_room', 'not_host',
   'not_your_turn', 'phase_lobby', 'phase_playing', 'room_full', 'room_started',
   'seat_is_bot', 'seat_not_empty', 'seat_taken', 'seats_not_filled', 'unknown_type', 'version',
   'account_unavailable', 'bad_origin', 'ceremony_expired', 'ceremony_failed',

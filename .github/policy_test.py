@@ -28,11 +28,28 @@ class PolicyTests(unittest.TestCase):
     def test_valid_tree(self):
         self.check(True)
 
+    def test_mobile_is_an_allowed_root(self):
+        (self.root / "mobile").mkdir()
+        self.check(True)
+        (self.root / "unexpected").mkdir()
+        self.check(False)
+
     def test_release_workflow_builds_macos_universal_sidecar_and_bundle(self):
         workflow = Path(__file__).with_name("workflows").joinpath("release.yml").read_text()
         for required in ("universal-apple-darwin", "aarch64-apple-darwin", "x86_64-apple-darwin",
                          "rustup target add", "lipo -create", "cargo tauri build --target"):
             self.assertIn(required, workflow)
+
+    def test_android_release_uses_signed_or_debug_artifacts_and_tests_binding(self):
+        workflow = Path(__file__).with_name("workflows").joinpath("release.yml").read_text()
+        build = Path(__file__).resolve().parents[1].joinpath("mobile/android/app/build.gradle.kts").read_text()
+        for required in ("go test -race ./...", "mobile/androidbind", "app-release.apk",
+                         "app-debug.apk", "refs/tags/", "apksigner", "CM_ANDROID_KEYSTORE_BASE64"):
+            self.assertIn(required, workflow)
+        self.assertNotIn("app-release-unsigned.apk android-artifacts", workflow)
+        for required in ("CM_ANDROID_KEYSTORE_PATH", "CM_ANDROID_KEYSTORE_PASSWORD",
+                         "CM_ANDROID_KEY_ALIAS", "CM_ANDROID_KEY_PASSWORD", "signingConfig"):
+            self.assertIn(required, build)
 
     def test_rejects_unlisted_and_missing_server_entries(self):
         (self.root / "server" / "extra").mkdir()
@@ -43,6 +60,14 @@ class PolicyTests(unittest.TestCase):
 
     def test_rejects_indented_dependency_directives(self):
         (self.root / "go.mod").write_text("module sample\n  require example.test/name v1.0.0\n")
+        self.check(False)
+
+    def test_mobile_module_may_have_dependencies(self):
+        module = self.root / "mobile" / "androidbind" / "go.mod"
+        module.parent.mkdir(parents=True)
+        module.write_text("module sample/mobile\n\ngo 1.26.0\nrequire example.test/name v1.0.0\n")
+        self.check(True)
+        (self.root / "go.mod").write_text("module sample\nrequire example.test/name v1.0.0\n")
         self.check(False)
 
     def test_rejects_missing_required_client_file(self):
@@ -105,6 +130,55 @@ class PolicyTests(unittest.TestCase):
                      "client/help.html", "client/nested.css", "client/diagram.svg"):
             with self.subTest(name=name):
                 path = self.root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(MARKER)
+                self.check(False)
+                path.unlink()
+
+    def test_mobile_sources_are_scanned_but_build_outputs_are_not(self):
+        for name in ("mobile/androidbind/bind.go", "mobile/android/app/src/config.json",
+                     "mobile/android/app/src/utility.py", "mobile/android/app/src/Screen.kt",
+                     "mobile/android/build.gradle.kts", "mobile/android/app/src/layout.xml",
+                     "mobile/android/gradle.properties"):
+            with self.subTest(name=name):
+                path = self.root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(MARKER)
+                self.check(False)
+                path.unlink()
+        for name in ("mobile/android/.gradle/cache/source.go",
+                     "mobile/android/build/generated.go",
+                     "mobile/android/app/build/generated.go",
+                     "mobile/android/.gradle/cache/script.kts",
+                     "mobile/android/app/build/layout.xml"):
+            with self.subTest(name=name):
+                path = self.root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(MARKER)
+                self.check(True)
+
+    def test_mobile_links_cannot_hide_sources(self):
+        mobile = self.root / "mobile"
+        mobile.symlink_to(self.root / "client", target_is_directory=True)
+        self.check(False)
+        mobile.unlink()
+        nested = mobile / "android" / "app" / "src"
+        nested.mkdir(parents=True)
+        (nested / "linked").symlink_to(self.root / "client", target_is_directory=True)
+        self.check(False)
+
+    def test_mobile_archives_are_not_scanned_as_text(self):
+        for name in ("mobile/android/app/libs/local.aar",
+                     "mobile/android/gradle/wrapper/gradle-wrapper.jar"):
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(MARKER)
+        self.check(True)
+
+    def test_android_text_extensions_are_scanned_outside_mobile(self):
+        for suffix in (".kt", ".kts", ".xml", ".properties"):
+            with self.subTest(suffix=suffix):
+                path = self.root / "desktop" / ("source" + suffix)
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(MARKER)
                 self.check(False)

@@ -229,6 +229,7 @@ type Session struct {
 	// snapshot, and a snapshot that was dropped while the seat had no live
 	// socket can never mute the joiner's first one.  A rejected-move re-send
 	// (§6: "state is re-sent") bypasses the comparison — the law says re-send.
+	// Observer snapshots are tracked per subscription under the same lock.
 	fanMu   sync.Mutex
 	fanLast [Seats][]byte
 	fanID   [Seats]any
@@ -315,6 +316,10 @@ type Session struct {
 	omu      sync.Mutex
 	watchers []*observerDelivery
 
+	// observerFullState is guarded by mu; default rooms retain the original
+	// declaration-only observer snapshots.
+	observerFullState bool
+
 	// botCache caches bot instances per (seat, hand) pair.
 	botCache botCache
 
@@ -381,6 +386,25 @@ type ObserverSocket interface {
 	WriteText(data []byte) error
 }
 
+// EnableObserverState opts this session into complete public observer snapshots.
+func (s *Session) EnableObserverState() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.observerFullState = true
+}
+
+// observerStateLocked selects the observer projection. The initial full
+// snapshot waits until play has started; later explicit sends may show a lobby.
+func (s *Session) observerStateLocked(initial bool) (protocol.State, bool) {
+	if !s.observerFullState {
+		return s.publicDeclarationStateLocked()
+	}
+	if initial && s.hand < 0 {
+		return protocol.State{}, false
+	}
+	return s.stateForLocked(-1), true
+}
+
 // AddObserver starts one socket watching this room.  Adding the same socket
 // twice is a no-op: observers are sockets, not seats, so there is no seat
 // vector to run out of and a full room still takes watchers.
@@ -388,6 +412,8 @@ func (s *Session) AddObserver(conn ObserverSocket) {
 	if conn == nil {
 		return
 	}
+	s.fanMu.Lock()
+	defer s.fanMu.Unlock()
 	s.omu.Lock()
 	for _, other := range s.watchers {
 		if other.conn == conn {
@@ -398,11 +424,22 @@ func (s *Session) AddObserver(conn ObserverSocket) {
 	target := &observerDelivery{conn: conn, done: make(chan struct{})}
 	s.watchers = append(s.watchers, target)
 	s.omu.Unlock()
-	// A mid-declaration join must see who owes the move immediately, not
-	// wait indefinitely for the very human action it is watching for.
-	if state, ok := s.publicDeclarationState(); ok {
+	s.mu.Lock()
+	state, ok := s.observerStateLocked(true)
+	s.mu.Unlock()
+	if ok {
 		if raw, err := protocol.Encode(state); err == nil {
-			s.writeObserver(target, raw)
+			// A seated socket already receives its own private state.
+			seated := false
+			for i := 0; i < s.room.SeatCount(); i++ {
+				if s.room.DeliveryIdentity(i) == conn {
+					seated = true
+					break
+				}
+			}
+			if !seated && s.writeObserver(target, raw) {
+				target.lastState = raw
+			}
 		}
 	}
 }
@@ -542,13 +579,24 @@ func (s *Session) SetNick(seat int, raw string) (string, error) {
 	if !changed {
 		return nick, nil
 	}
-	if err := s.SendRoom(); err != nil {
-		return nick, err
-	}
+	roomErr := s.SendRoom()
 	// The roster alone would leave every seat looking at an old snapshot: the
 	// map rides state too, so the snapshots go right behind the roster.
-	if err := s.pushSnapshots(); err != nil {
-		return nick, err
+	var seatErr error
+	if roomErr == nil {
+		seatErr = s.pushSnapshots()
+	}
+	s.fanMu.Lock()
+	observerErr := s.sendObserverStateFan(true)
+	s.fanMu.Unlock()
+	if roomErr != nil {
+		return nick, roomErr
+	}
+	if seatErr != nil {
+		return nick, seatErr
+	}
+	if observerErr != nil {
+		return nick, observerErr
 	}
 	return nick, nil
 }
@@ -915,14 +963,16 @@ func (s *Session) startHandAt(beneficiado int) error {
 
 	s.room.SetHand(hand, true)
 	s.room.PublishPendingRoster()
-	if err := s.broadcast(protocol.THandStarted, protocol.HandStarted{
+	bErr := s.broadcast(protocol.THandStarted, protocol.HandStarted{
 		Index:    hand,
 		Kind:     protocol.HandNormal,
 		Contract: string(s.table.Contract),
-	}); err != nil {
-		return err
+	})
+	sErr := s.sendStates()
+	if bErr != nil {
+		return bErr
 	}
-	return s.sendStates()
+	return sErr
 }
 
 // clearBotCache clears the bot cache so fresh bots are created for the new hand.
@@ -1632,13 +1682,55 @@ func (s *Session) SendStates() error { return s.sendStates() }
 func (s *Session) sendStates() error {
 	s.fanMu.Lock()
 	defer s.fanMu.Unlock()
+	var firstErr error
 	for seat := 0; seat < Seats; seat++ {
-		if err := s.sendStateFan(seat, true); err != nil {
-			return err
+		if err := s.sendStateFan(seat, true); err != nil && firstErr == nil {
+			firstErr = err
 		}
 	}
-	if state, ok := s.publicDeclarationState(); ok {
-		s.fanoutObservers(state)
+	observerErr := s.sendObserverStateFan(false)
+	if firstErr != nil {
+		return firstErr
+	}
+	return observerErr
+}
+
+// sendObserverStateFan publishes under fanMu. fullOnly suppresses legacy
+// declaration snapshots on paths, such as SetNick, that did not send them.
+func (s *Session) sendObserverStateFan(fullOnly bool) error {
+	s.omu.Lock()
+	targets := append([]*observerDelivery(nil), s.watchers...)
+	s.omu.Unlock()
+	if len(targets) > 0 {
+		s.mu.Lock()
+		var state protocol.State
+		var ok bool
+		if !fullOnly || s.observerFullState {
+			state, ok = s.observerStateLocked(false)
+		}
+		s.mu.Unlock()
+		if !ok {
+			return nil
+		}
+		raw, err := protocol.Encode(state)
+		if err != nil {
+			return err
+		}
+		for _, target := range targets {
+			if bytes.Equal(target.lastState, raw) {
+				continue
+			}
+			seated := false
+			for i := 0; i < s.room.SeatCount(); i++ {
+				if s.room.DeliveryIdentity(i) == target.conn {
+					seated = true
+					break
+				}
+			}
+			if !seated && s.writeObserver(target, raw) {
+				target.lastState = raw
+			}
+		}
 	}
 	return nil
 }
@@ -1687,9 +1779,8 @@ func (s *Session) sendStateFan(seat int, dedup bool) error {
 //
 // Nothing is filtered for observers on purpose: every §4 broadcast King emits
 // (hand_started, bid_placed, trick_played, hand_over, game_over, …) is public
-// table state, and the only private channel in King today is the per-seat
-// `state` snapshot, which is addressed BY SEAT (sendState/SendToSeat) and so
-// can never reach a socket that holds no seat.  A filter would be dead code.
+// table state. Per-seat `state` snapshots are addressed BY SEAT; the separate
+// observer snapshot is constructed without private data.
 func (s *Session) broadcast(eventType string, msg any) error {
 	err := s.room.Broadcast(msg)
 	// A failed seated socket must not suppress observer delivery or the event
@@ -1733,6 +1824,13 @@ func (s *Session) StateFor(seat int) protocol.State {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.stateForLocked(seat)
+}
+
+// PublicState returns the current table snapshot without any private seat data.
+func (s *Session) PublicState() protocol.State {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stateForLocked(-1)
 }
 
 // stateForLocked builds the §4 state of one seat.  Caller holds s.mu.
@@ -1853,7 +1951,7 @@ func (s *Session) stateForLocked(seat int) protocol.State {
 		}
 	}
 	state.TricksWon = tricksWon(s.table)
-	if s.phase == PhaseAuction || s.phase == "declaration" || s.phase == PhasePlaying {
+	if seat >= 0 && seat < Seats && (s.phase == PhaseAuction || s.phase == "declaration" || s.phase == PhasePlaying) {
 		// Privacy: the hand of this seat and nobody else's (§4).
 		state.Hand = cardTokens(s.table.Hands[seat])
 	}
@@ -1928,6 +2026,9 @@ func (s *Session) recordRescued(seat int, reason string) {
 
 // legalCodes renders the codes legal for one seat right now (§6 state.legal).
 func legalCodes(table *king.Table, phase string, declarer, seat int) json.RawMessage {
+	if seat < 0 || seat >= Seats {
+		return nil
+	}
 	codes := struct {
 		Bid      []string `json:"bid"`
 		Pass     bool     `json:"pass"`

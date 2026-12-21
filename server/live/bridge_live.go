@@ -98,15 +98,21 @@ func (s *Session) startBridgeHand() error {
 	if s.bridge == nil {
 		s.bridge = &bridgeGame{}
 	}
-	err := s.dealBridgeLocked()
+	before := s.hand
+	bErr := s.dealBridgeLocked()
+	dealt := s.hand > before
 	s.mu.Unlock()
-	if err != nil {
-		return err
+	if bErr != nil && !dealt {
+		return bErr
 	}
 	// dealBridgeLocked ran under s.mu, so the roster publication that
 	// SetHand queued goes out here, with no session lock held (#206).
 	s.room.PublishPendingRoster()
-	return s.sendStates()
+	sErr := s.sendStates()
+	if bErr != nil {
+		return bErr
+	}
+	return sErr
 }
 
 // dealBridgeLocked deals the current board and opens its auction. Caller holds s.mu.
@@ -206,6 +212,9 @@ func (s *Session) bridgeLegalLocked(seat int) (bids []string, pass bool, play []
 }
 
 func (s *Session) bridgeLegalJSONLocked(seat int) json.RawMessage {
+	if seat < 0 || seat >= Seats {
+		return nil
+	}
 	bids, pass, play := s.bridgeLegalLocked(seat)
 	out := struct {
 		Bid  []string `json:"bid"`
@@ -300,7 +309,9 @@ func (s *Session) bridgeStateForLocked(seat int) protocol.State {
 		}
 		info.Calls = append(info.Calls, bc)
 	}
-	info.Candidates = s.bridgeCandidatesLocked(seat)
+	if seat >= 0 && seat < Seats {
+		info.Candidates = s.bridgeCandidatesLocked(seat)
+	}
 	if s.phase == PhaseAuction {
 		var cur json.RawMessage
 		calls := g.auction.Calls()
@@ -315,7 +326,7 @@ func (s *Session) bridgeStateForLocked(seat int) protocol.State {
 			ActiveBidders: []int{int(g.auction.Turn())}, Phase: "bidding",
 		}
 	}
-	if s.phase == PhaseAuction || s.phase == PhasePlaying {
+	if seat >= 0 && seat < Seats && (s.phase == PhaseAuction || s.phase == PhasePlaying) {
 		hand := g.board.Hands[seat][:]
 		if g.round != nil {
 			hand = nil

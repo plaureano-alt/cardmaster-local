@@ -7,11 +7,15 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	mrand "math/rand"
+	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -29,6 +33,8 @@ type Config struct {
 	UpstreamOrigin  string
 	UpstreamWS      string
 	LANPollInterval time.Duration
+	TVAttachGrace   time.Duration
+	LANAddresses    func() ([]string, error)
 	lanPollTicks    <-chan time.Time
 	lanListen       func(string, string) (net.Listener, error)
 }
@@ -52,7 +58,9 @@ type Server struct {
 	closed            bool
 	bg                sync.WaitGroup
 	sessions          map[string]*live.Session
-	sockets           map[*ws.Conn]bool
+	tvRooms           map[string]bool
+	drivers           map[*live.Session]*sync.Mutex
+	sockets           map[*ws.Conn]*connection
 	cacheMu           sync.RWMutex
 	cache             cacheData
 	refresh           sync.Mutex
@@ -65,7 +73,11 @@ type Server struct {
 }
 
 func Start(cfg Config) (*Server, error) {
-	return startWithLANIPs(cfg, candidateLANAddresses)
+	lookup := cfg.LANAddresses
+	if lookup == nil {
+		lookup = candidateLANAddresses
+	}
+	return startWithLANIPs(cfg, lookup)
 }
 
 func startWithLANIPs(cfg Config, lanIPsFn func() ([]string, error)) (*Server, error) {
@@ -129,8 +141,11 @@ func startWithLANIPs(cfg Config, lanIPsFn func() ([]string, error)) (*Server, er
 	if cfg.LANPollInterval <= 0 {
 		cfg.LANPollInterval = 3 * time.Second
 	}
+	if cfg.TVAttachGrace <= 0 {
+		cfg.TVAttachGrace = 30 * time.Second
+	}
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &Server{cfg: cfg, listener: listener, ctx: ctx, cancel: cancel, hub: hub.NewHub(), sessions: map[string]*live.Session{}, sockets: map[*ws.Conn]bool{}, instanceID: hex.EncodeToString(identity[:])}
+	s := &Server{cfg: cfg, listener: listener, ctx: ctx, cancel: cancel, hub: hub.NewHub(), sessions: map[string]*live.Session{}, tvRooms: map[string]bool{}, sockets: map[*ws.Conn]*connection{}, instanceID: hex.EncodeToString(identity[:])}
 	s.hub.SetListener(s)
 	if err := s.loadCache(); err != nil {
 		cancel()
@@ -139,6 +154,9 @@ func startWithLANIPs(cfg Config, lanIPsFn func() ([]string, error)) (*Server, er
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/local/status", s.status)
+	mux.HandleFunc("/api/local/health", s.health)
+	mux.HandleFunc("/api/local/tv-room", s.createTVRoom)
+	mux.HandleFunc("/api/local/tv-room/", s.startTVRoom)
 	mux.HandleFunc("/api/home", s.home)
 	mux.HandleFunc("/magazine-asset/", s.asset)
 	mux.HandleFunc("/ws", s.serveWS)
@@ -146,7 +164,7 @@ func startWithLANIPs(cfg Config, lanIPsFn func() ([]string, error)) (*Server, er
 	mux.Handle("/", http.FileServer(http.FS(web.WebFS)))
 	var ready atomic.Bool
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !ready.Load() && r.URL.Path != "/api/local/status" {
+		if !ready.Load() && r.URL.Path != "/api/local/status" && r.URL.Path != "/api/local/health" {
 			http.Error(w, "starting", http.StatusServiceUnavailable)
 			return
 		}
@@ -188,7 +206,15 @@ func startWithLANIPs(cfg Config, lanIPsFn func() ([]string, error)) (*Server, er
 
 func (s *Server) Port() int { return s.listener.Addr().(*net.TCPAddr).Port }
 
+func (s *Server) Closed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closed
+}
+
 func (s *Server) InstanceID() string { return s.instanceID }
+
+func (s *Server) ActiveRooms() int { return s.activeRoomCount() }
 
 func (s *Server) pollLAN() {
 	ticks := s.cfg.lanPollTicks
@@ -257,11 +283,11 @@ func (s *Server) Close(ctx context.Context) error {
 	for _, ln := range listeners {
 		_ = ln.Close()
 	}
-	for _, code := range s.hub.Codes() {
-		s.retireRoom(code)
-	}
 	done := make(chan struct{})
 	go func() {
+		for _, code := range s.hub.Codes() {
+			s.retireRoom(code)
+		}
 		s.bg.Wait()
 		close(done)
 	}()
@@ -292,6 +318,142 @@ func (s *Server) launch(fn func()) bool {
 
 func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{"local_mode": true, "port": s.Port(), "lan_urls": s.LANURLs(), "instance_id": s.InstanceID(), "active_rooms": s.activeRoomCount()})
+}
+
+func (s *Server) health(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "local_mode": true, "port": s.Port(), "instance_id": s.InstanceID()})
+}
+
+func allowTVPost(w http.ResponseWriter, r *http.Request, requireJSON bool) bool {
+	if strings.EqualFold(r.Header.Get("Sec-Fetch-Site"), "cross-site") {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return false
+	}
+	origins := r.Header.Values("Origin")
+	if len(origins) > 0 {
+		origin, err := url.Parse(origins[0])
+		if len(origins) != 1 || err != nil || origin.Scheme != "http" || origin.Host != r.Host ||
+			origin.User != nil || origin.Path != "" || origin.RawQuery != "" || origin.Fragment != "" {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return false
+		}
+	}
+	if requireJSON {
+		mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		if err != nil || mediaType != "application/json" {
+			http.Error(w, "unsupported media type", http.StatusUnsupportedMediaType)
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) createTVRoom(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !allowTVPost(w, r, true) {
+		return
+	}
+	var input struct {
+		Game string `json:"game"`
+	}
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+	if err := decoder.Decode(&input); err != nil || !knownGame(input.Game) {
+		http.Error(w, "invalid game", http.StatusBadRequest)
+		return
+	}
+	if err := decoder.Decode(new(any)); err != io.EOF {
+		http.Error(w, "invalid request", http.StatusBadRequest)
+		return
+	}
+	room, err := s.hub.Create(input.Game)
+	if err != nil {
+		http.Error(w, "room unavailable", http.StatusInternalServerError)
+		return
+	}
+	if err := room.ConfigureLobby(live.Seats, "", false, 0); err != nil {
+		s.retireRoom(room.Code)
+		http.Error(w, "room unavailable", http.StatusInternalServerError)
+		return
+	}
+	sess := live.NewWithSource(room, mrand.NewSource(time.Now().UnixNano()))
+	sess.DelegateRescueDrive()
+	sess.EnableObserverState()
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		s.retireRoom(room.Code)
+		http.Error(w, "server closed", http.StatusServiceUnavailable)
+		return
+	}
+	s.sessions[room.Code] = sess
+	s.tvRooms[room.Code] = true
+	s.mu.Unlock()
+	s.launch(func() {
+		timer := time.NewTimer(s.cfg.TVAttachGrace)
+		defer timer.Stop()
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-timer.C:
+		}
+		room.LockLobby()
+		defer room.UnlockLobby()
+		if s.activeSession(room) == sess && sess.Phase() == live.PhaseLobby &&
+			sess.Observers() == 0 && !room.HasReturningOwner() {
+			s.retireRoomLocked(room)
+		}
+	})
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusCreated)
+	writeJSON(w, map[string]any{"code": room.Code, "game": input.Game})
+}
+
+func (s *Server) startTVRoom(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !allowTVPost(w, r, r.ContentLength != 0) {
+		return
+	}
+	path := strings.TrimPrefix(r.URL.Path, "/api/local/tv-room/")
+	code, suffix, ok := strings.Cut(path, "/")
+	if !ok || suffix != "start" {
+		http.NotFound(w, r)
+		return
+	}
+	room, err := s.hub.Room(code)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	room.LockLobby()
+	defer room.UnlockLobby()
+	s.mu.Lock()
+	tv := s.tvRooms[code]
+	s.mu.Unlock()
+	sess := s.activeSession(room)
+	if !tv || sess == nil {
+		http.NotFound(w, r)
+		return
+	}
+	if sess.Phase() != live.PhaseLobby {
+		http.Error(w, "room cannot start", http.StatusConflict)
+		return
+	}
+	// Once dealt, a failed seated-socket delivery cannot undo the start.
+	if err := s.startRoomLocked(room, sess, -1, true); err != nil && room.HandIndex() < 0 {
+		http.Error(w, "room cannot start", http.StatusConflict)
+		return
+	}
+	writeJSON(w, map[string]any{"started": true, "code": code})
 }
 
 func writeJSON(w http.ResponseWriter, v any) {

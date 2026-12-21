@@ -64,6 +64,19 @@ func (s *Server) LANURLs() []string {
 	return urls
 }
 
+// RefreshLAN immediately reconciles dynamic LAN listeners with the current addresses.
+func (s *Server) RefreshLAN() {
+	s.lanMu.Lock()
+	defer s.lanMu.Unlock()
+	if s.lanClosed || s.cfg.LocalhostOnly || !s.lanDynamic {
+		return
+	}
+	if s.cfg.LANAddresses != nil {
+		s.lanDenied = nil
+	}
+	_ = s.syncLANLocked()
+}
+
 // The caller holds lanMu.
 func (s *Server) syncLANLocked() error {
 	if err := s.reconcileLANLocked(); err != nil {

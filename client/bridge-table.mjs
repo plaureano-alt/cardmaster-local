@@ -164,7 +164,9 @@ function handIndexOf(st) {
  */
 function buildModel(client) {
   const st = client.lastState && typeof client.lastState === 'object' ? client.lastState : {};
-  const you = num(st.you, num(client.seat, 0));
+  const isSeat = (seat) => Number.isInteger(seat) && seat >= 0 && seat < 4;
+  const viewer = isSeat(st.you) ? st.you : (isSeat(client.seat) ? client.seat : null);
+  const you = viewer ?? 0;
   const legal = normalizeLegal(st.legal);
   const plays = {};
   if (st.trick && Array.isArray(st.trick.plays)) {
@@ -176,8 +178,6 @@ function buildModel(client) {
   const done = Array.isArray(bridge.tricks) ? bridge.tricks.length : 0;
   const phase = String(st.phase || '');
   const canCall = phase === 'auction' && (legal.pass || legal.bid.length > 0);
-  const isSeat = (seat) => Number.isInteger(seat) && seat >= 0 && seat < 4;
-  const viewer = isSeat(st.you) ? st.you : (isSeat(client.seat) ? client.seat : null);
   const names = st.names || client.room?.names || {};
   return {
     you,
@@ -420,7 +420,7 @@ export function scoreReadout(model) {
  */
 export function lastTrickWinner(model) {
   const tricks = Array.isArray(model.bridge?.tricks) ? model.bridge.tricks : [];
-  const last = tricks[tricks.length - 1];
+  const last = tricks.at(-1);
   return last && Number.isFinite(Number(last.winner)) && num(last.winner, -1) >= 0 ? num(last.winner) : null;
 }
 

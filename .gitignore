@@ -2,3 +2,7 @@
 /desktop/binaries/
 /desktop/icons/generated/
 /desktop/gen/
+/mobile/android/app/libs/*.aar
+/mobile/android/.gradle/
+/mobile/android/**/build/
+/mobile/android/local.properties

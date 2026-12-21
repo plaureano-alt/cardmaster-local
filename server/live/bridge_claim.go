@@ -108,7 +108,7 @@ func (s *Session) bridgeClaimInfoLocked(seat int) *protocol.BridgeClaim {
 			info.Votes[k] = v
 		}
 	}
-	if c.isVoter(seat) && seat%2 != c.Seat%2 {
+	if seat >= 0 && seat < Seats && c.isVoter(seat) && seat%2 != c.Seat%2 {
 		info.Hand = cardCodes(g.round.Hand(bridge.Player(c.Seat)))
 	}
 	return info

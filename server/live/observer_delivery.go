@@ -18,6 +18,8 @@ type observerDelivery struct {
 	mu   sync.Mutex
 	done chan struct{}
 	once sync.Once
+	// lastState is guarded by the owning session's fanMu.
+	lastState []byte
 }
 
 func (o *observerDelivery) stop() { o.once.Do(func() { close(o.done) }) }
@@ -34,12 +36,12 @@ func (o *observerDelivery) closeSocket() {
 // writeObserver keeps the synchronous fanout contract (including handler wire
 // fences) while making subscription removal and transport failure cancellable.
 // No subscription-list lock is held during a write or while awaiting it.
-func (s *Session) writeObserver(o *observerDelivery, raw []byte) {
+func (s *Session) writeObserver(o *observerDelivery, raw []byte) bool {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	select {
 	case <-o.done:
-		return
+		return false
 	default:
 	}
 	result := make(chan error, 1)
@@ -49,7 +51,7 @@ func (s *Session) writeObserver(o *observerDelivery, raw []byte) {
 	select {
 	case err := <-result:
 		if err == nil {
-			return
+			return true
 		}
 	case <-o.done:
 	case <-timer.C:
@@ -59,6 +61,7 @@ func (s *Session) writeObserver(o *observerDelivery, raw []byte) {
 	// Socket teardown is isolated too: an adapter's Close must not extend
 	// room publication. ws.Conn.Close interrupts its in-flight write.
 	go o.closeSocket()
+	return false
 }
 
 func (s *Session) removeObserver(target *observerDelivery) {

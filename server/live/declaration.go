@@ -27,15 +27,15 @@ func declarationMenu() []any {
 func (s *Session) publicDeclarationState() (protocol.State, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.publicDeclarationStateLocked()
+}
+
+func (s *Session) publicDeclarationStateLocked() (protocol.State, bool) {
 	if s.game != protocol.GameKing || s.table == nil || (s.phase != "declaration" &&
 		(s.table.AuctionResult == nil || s.table.AuctionResult.FirstLeader == nil)) {
 		return protocol.State{}, false
 	}
-	state := s.stateForLocked(0)
-	state.You = -1
-	state.Hand = nil
-	state.Legal = nil
-	return state, true
+	return s.stateForLocked(-1), true
 }
 
 func (s *Session) applyTrumpLocked(seat int, declaration king.TrumpDeclaration) error {
