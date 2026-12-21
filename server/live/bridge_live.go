@@ -98,15 +98,21 @@ func (s *Session) startBridgeHand() error {
 	if s.bridge == nil {
 		s.bridge = &bridgeGame{}
 	}
-	err := s.dealBridgeLocked()
+	before := s.hand
+	bErr := s.dealBridgeLocked()
+	dealt := s.hand > before
 	s.mu.Unlock()
-	if err != nil {
-		return err
+	if bErr != nil && !dealt {
+		return bErr
 	}
 	// dealBridgeLocked ran under s.mu, so the roster publication that
 	// SetHand queued goes out here, with no session lock held (#206).
 	s.room.PublishPendingRoster()
-	return s.sendStates()
+	sErr := s.sendStates()
+	if bErr != nil {
+		return bErr
+	}
+	return sErr
 }
 
 // dealBridgeLocked deals the current board and opens its auction. Caller holds s.mu.

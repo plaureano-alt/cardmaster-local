@@ -112,13 +112,15 @@ func (s *Session) startSuecaHand() error {
 	s.mu.Unlock()
 	s.room.SetHand(s.hand, true)
 	s.room.PublishPendingRoster()
-	if err := s.broadcast(protocol.THandStarted, protocol.HandStarted{
+	bErr := s.broadcast(protocol.THandStarted, protocol.HandStarted{
 		Index: s.hand,
 		Kind:  protocol.HandNormal,
-	}); err != nil {
-		return err
+	})
+	sErr := s.sendStates()
+	if bErr != nil {
+		return bErr
 	}
-	return s.sendStates()
+	return sErr
 }
 
 func suecaLegalCodes(table *sueca.Table, phase string, seat int) json.RawMessage {

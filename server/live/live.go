@@ -229,12 +229,10 @@ type Session struct {
 	// snapshot, and a snapshot that was dropped while the seat had no live
 	// socket can never mute the joiner's first one.  A rejected-move re-send
 	// (§6: "state is re-sent") bypasses the comparison — the law says re-send.
-	// fanObserverLast tracks the last public snapshot sent to the observer
-	// group. A new observer always gets its own initial snapshot.
-	fanMu           sync.Mutex
-	fanLast         [Seats][]byte
-	fanID           [Seats]any
-	fanObserverLast []byte
+	// Observer snapshots are tracked per subscription under the same lock.
+	fanMu   sync.Mutex
+	fanLast [Seats][]byte
+	fanID   [Seats]any
 
 	room *hub.Room
 	rng  *rand.Rand
@@ -424,12 +422,8 @@ func (s *Session) AddObserver(conn ObserverSocket) {
 		}
 	}
 	target := &observerDelivery{conn: conn, done: make(chan struct{})}
-	first := len(s.watchers) == 0
 	s.watchers = append(s.watchers, target)
 	s.omu.Unlock()
-	if first {
-		s.fanObserverLast = nil
-	}
 	s.mu.Lock()
 	state, ok := s.observerStateLocked(true)
 	s.mu.Unlock()
@@ -443,11 +437,8 @@ func (s *Session) AddObserver(conn ObserverSocket) {
 					break
 				}
 			}
-			if !seated {
-				s.writeObserver(target, raw)
-				if first {
-					s.fanObserverLast = raw
-				}
+			if !seated && s.writeObserver(target, raw) {
+				target.lastState = raw
 			}
 		}
 	}
@@ -972,14 +963,16 @@ func (s *Session) startHandAt(beneficiado int) error {
 
 	s.room.SetHand(hand, true)
 	s.room.PublishPendingRoster()
-	if err := s.broadcast(protocol.THandStarted, protocol.HandStarted{
+	bErr := s.broadcast(protocol.THandStarted, protocol.HandStarted{
 		Index:    hand,
 		Kind:     protocol.HandNormal,
 		Contract: string(s.table.Contract),
-	}); err != nil {
-		return err
+	})
+	sErr := s.sendStates()
+	if bErr != nil {
+		return bErr
 	}
-	return s.sendStates()
+	return sErr
 }
 
 // clearBotCache clears the bot cache so fresh bots are created for the new hand.
@@ -1706,9 +1699,9 @@ func (s *Session) sendStates() error {
 // declaration snapshots on paths, such as SetNick, that did not send them.
 func (s *Session) sendObserverStateFan(fullOnly bool) error {
 	s.omu.Lock()
-	hasObservers := len(s.watchers) > 0
+	targets := append([]*observerDelivery(nil), s.watchers...)
 	s.omu.Unlock()
-	if hasObservers {
+	if len(targets) > 0 {
 		s.mu.Lock()
 		var state protocol.State
 		var ok bool
@@ -1723,9 +1716,20 @@ func (s *Session) sendObserverStateFan(fullOnly bool) error {
 		if err != nil {
 			return err
 		}
-		if !bytes.Equal(s.fanObserverLast, raw) {
-			s.fanoutObservers(state)
-			s.fanObserverLast = raw
+		for _, target := range targets {
+			if bytes.Equal(target.lastState, raw) {
+				continue
+			}
+			seated := false
+			for i := 0; i < s.room.SeatCount(); i++ {
+				if s.room.DeliveryIdentity(i) == target.conn {
+					seated = true
+					break
+				}
+			}
+			if !seated && s.writeObserver(target, raw) {
+				target.lastState = raw
+			}
 		}
 	}
 	return nil

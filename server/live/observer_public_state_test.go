@@ -5,13 +5,33 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 
+	"cardmaster-local/server/hub"
 	"cardmaster-local/server/protocol"
 )
 
 type publicStateWatcher struct {
 	mu     sync.Mutex
 	states []protocol.State
+}
+
+type gatedStateWatcher struct {
+	publicStateWatcher
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (w *gatedStateWatcher) WriteText(raw []byte) error {
+	if err := w.publicStateWatcher.WriteText(raw); err != nil {
+		return err
+	}
+	w.once.Do(func() {
+		close(w.entered)
+		<-w.release
+	})
+	return nil
 }
 
 func (w *publicStateWatcher) WriteText(raw []byte) error {
@@ -126,6 +146,119 @@ func TestObserverPublicSnapshotsAcrossGames(t *testing.T) {
 				}
 				checkPublicSnapshot(t, got[1])
 			}
+		})
+	}
+}
+
+func TestJoiningObserverReceivesEachNewSnapshotOnce(t *testing.T) {
+	s := newTestTable(t)
+	s.EnableObserverState()
+	if err := s.Begin(); err != nil {
+		t.Fatal(err)
+	}
+	first := &publicStateWatcher{}
+	s.AddObserver(first)
+	turn := *s.PublicState().ExpectedSeat
+	play := legalOf(t, s, turn).Play[0]
+	s.mu.Lock()
+	err := s.applyLocked(turn, move{Play: play})
+	s.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	second := &gatedStateWatcher{entered: make(chan struct{}), release: make(chan struct{})}
+	joined := make(chan struct{})
+	go func() {
+		s.AddObserver(second)
+		close(joined)
+	}()
+	select {
+	case <-second.entered:
+	case <-time.After(3 * time.Second):
+		close(second.release)
+		t.Fatal("new observer did not receive its initial snapshot")
+	}
+	sent := make(chan error, 1)
+	go func() { sent <- s.SendStates() }()
+	close(second.release)
+	select {
+	case <-joined:
+	case <-time.After(3 * time.Second):
+		t.Fatal("observer registration blocked")
+	}
+	select {
+	case err := <-sent:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("snapshot fan-out blocked")
+	}
+	if got := first.snapshots(); len(got) != 2 || got[1].Trick == nil || len(got[1].Trick.Plays) != 1 {
+		t.Fatalf("existing observer missed changed state: %+v", got)
+	}
+	if got := second.snapshots(); len(got) != 1 || got[0].Trick == nil || len(got[0].Trick.Plays) != 1 {
+		t.Fatalf("new observer initial state repeated: %+v", got)
+	}
+	turn = *s.PublicState().ExpectedSeat
+	play = legalOf(t, s, turn).Play[0]
+	if applied, err := s.ApplyAction(turn, json.RawMessage(fmt.Sprintf(`{"play":%q}`, play))); err != nil || !applied {
+		t.Fatalf("second play failed: applied=%v err=%v", applied, err)
+	}
+	for _, watcher := range []*publicStateWatcher{first, &second.publicStateWatcher} {
+		got := watcher.snapshots()
+		last := got[len(got)-1]
+		if last.Trick == nil || len(last.Trick.Plays) != 2 {
+			t.Fatalf("observer missed subsequent state: %+v", got)
+		}
+	}
+}
+
+func TestHandStartedFailureStillSendsHealthySeatState(t *testing.T) {
+	for _, game := range []string{protocol.GameKing, protocol.GameSueca, protocol.GameBridge} {
+		t.Run(game, func(t *testing.T) {
+			h := hub.NewHub()
+			room, err := h.Create(game)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s := New(room)
+			sock := newSockets(t, 2)
+			for i := 0; i < 2; i++ {
+				if _, _, err := room.Join(Seats, sock.serverConns[i]); err != nil {
+					t.Fatal(err)
+				}
+				if err := s.ClaimSeat(i); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := sock.serverConns[0].Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Begin(); err == nil {
+				t.Fatal("failed hand start delivery was not reported")
+			}
+			for i := 0; i < 20; i++ {
+				raw, envelope := nextFrame(t, sock.clients[1])
+				if envelope.T != protocol.TState {
+					continue
+				}
+				var state protocol.State
+				if err := json.Unmarshal(raw, &state); err != nil {
+					t.Fatal(err)
+				}
+				if state.You != 1 {
+					t.Fatalf("wrong seat state: %+v", state)
+				}
+				if game != protocol.GameSueca && len(state.Hand) != 13 {
+					t.Fatalf("healthy player missed dealt cards: %+v", state)
+				}
+				if game == protocol.GameSueca && state.Phase != PhaseTrumpChoice {
+					t.Fatalf("healthy player missed dealer choice: %+v", state)
+				}
+				return
+			}
+			t.Fatal("healthy player missed initial state")
 		})
 	}
 }
