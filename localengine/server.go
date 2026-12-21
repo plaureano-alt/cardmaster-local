@@ -55,8 +55,7 @@ type Server struct {
 	bg                sync.WaitGroup
 	sessions          map[string]*live.Session
 	tvRooms           map[string]bool
-	driverMu          sync.Mutex
-	drivers           map[*live.Session]*driverRun
+	drivers           map[*live.Session]*sync.Mutex
 	sockets           map[*ws.Conn]bool
 	cacheMu           sync.RWMutex
 	cache             cacheData

@@ -77,6 +77,98 @@ type failStateWriter struct {
 	failed chan struct{}
 }
 
+type heldTurnObserver struct {
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (w *heldTurnObserver) WriteText(raw []byte) error {
+	var state protocol.State
+	if err := json.Unmarshal(raw, &state); err != nil {
+		return err
+	}
+	if state.T == protocol.TState && state.ExpectedSeat != nil && *state.ExpectedSeat == 0 &&
+		state.Trick != nil && len(state.Trick.Plays) == 3 {
+		w.once.Do(func() {
+			close(w.entered)
+			<-w.release
+		})
+	}
+	return nil
+}
+
+func startHumanBotFixture(t *testing.T, beneficiary int, provider plugin.BotProvider) (*Server, *live.Session, *ws.Client) {
+	t.Helper()
+	s := startTestServer(t, Config{})
+	code := createTVRoom(t, s, "king")
+	room, err := s.hub.Room(code)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess := s.session(code)
+	phone := dialTest(t, s)
+	sendTest(t, phone, fmt.Sprintf(`{"v":0,"t":"join","code":%q}`, code))
+	readUntil(t, phone, "seat_assigned")
+	room.LockLobby()
+	sess.UseBotProvider(provider)
+	sess.UseBotTiers([]string{"h0", "h0", "h0", "h0"})
+	err = room.StartTableWithoutHost(true)
+	if err == nil {
+		err = sess.BeginAt(beneficiary)
+	}
+	room.UnlockLobby()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s, sess, phone
+}
+
+func readDriverError(t *testing.T, c *ws.Client) map[string]any {
+	t.Helper()
+	frames := make(chan map[string]any, 1)
+	errs := make(chan error, 1)
+	go func() {
+		for {
+			_, raw, err := c.ReadMessage()
+			if err != nil {
+				errs <- err
+				return
+			}
+			var frame map[string]any
+			if err := json.Unmarshal(raw, &frame); err != nil {
+				errs <- err
+				return
+			}
+			if frame["t"] == "error" {
+				frames <- frame
+				return
+			}
+		}
+	}()
+	select {
+	case frame := <-frames:
+		return frame
+	case err := <-errs:
+		t.Fatal(err)
+	case <-time.After(5 * time.Second):
+		_ = c.Close()
+		t.Fatal("timed out waiting for driver error")
+	}
+	return nil
+}
+
+func firstLegalPlay(t *testing.T, s *live.Session, seat int) string {
+	t.Helper()
+	var legal struct {
+		Play []string `json:"play"`
+	}
+	if err := json.Unmarshal(s.StateFor(seat).Legal, &legal); err != nil || len(legal.Play) == 0 {
+		t.Fatalf("seat %d has no legal play: %+v, %v", seat, legal, err)
+	}
+	return legal.Play[0]
+}
+
 func (w failStateWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	conn, rw, err := w.ResponseWriter.(http.Hijacker).Hijack()
 	if err != nil {
@@ -598,7 +690,7 @@ func TestBotDriverStopsWhenRoomRetires(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		s.drive(sess)
+		s.driveAsync(sess)
 	}()
 	select {
 	case <-bots.entered:
@@ -651,7 +743,7 @@ func TestConcurrentDriversDoNotSkipHands(t *testing.T) {
 		go func() {
 			defer workers.Done()
 			<-start
-			s.drive(sess)
+			s.driveAsync(sess)
 		}()
 	}
 	workers.Add(1)
@@ -674,9 +766,24 @@ func TestConcurrentDriversDoNotSkipHands(t *testing.T) {
 	// Include any driver launched by the disconnect callback.
 	s.bg.Wait()
 	var hands []int
+	tricks := 0
+	ended := false
 	for _, event := range sess.Events() {
-		if event.Type == protocol.THandStarted {
+		switch event.Type {
+		case protocol.TTrickWon:
+			tricks++
+		case protocol.THandEnded:
+			hand := event.Payload.(protocol.HandEnded)
+			if len(hand.Totals) != live.Seats {
+				t.Fatalf("completed hand missing scores: %+v", hand)
+			}
+			ended = true
+		case protocol.THandStarted:
+			if len(hands) > 0 && (!ended || tricks != 13) {
+				t.Fatalf("next hand began before 13 completed tricks and scores: tricks=%d ended=%v", tricks, ended)
+			}
 			hands = append(hands, event.Payload.(protocol.HandStarted).Index)
+			tricks, ended = 0, false
 		}
 	}
 	if len(hands) < 2 {
@@ -689,7 +796,133 @@ func TestConcurrentDriversDoNotSkipHands(t *testing.T) {
 	}
 }
 
-func TestConcurrentDriverRequestsCoalesceAndRetry(t *testing.T) {
+func TestHumanActionReceivesBotFailure(t *testing.T) {
+	bots := &gatedBotProvider{entered: make(chan struct{}), release: make(chan struct{}), failFirst: true}
+	close(bots.release)
+	_, sess, phone := startHumanBotFixture(t, 3, bots)
+	play := firstLegalPlay(t, sess, 0)
+	sendTest(t, phone, fmt.Sprintf(`{"v":0,"t":"action","move":{"play":%q}}`, play))
+	frame := readDriverError(t, phone)
+	if frame["code"] != protocol.ErrCodeIllegal {
+		t.Fatalf("unexpected error frame: %v", frame)
+	}
+	if bots.calls.Load() != 1 {
+		t.Fatalf("expected one failed bot decision, got %d", bots.calls.Load())
+	}
+	playerMoved := false
+	for _, event := range sess.Events() {
+		if event.Type == protocol.TTrickPlayed && event.Payload.(protocol.TrickPlayed).Seat == 0 {
+			playerMoved = true
+		}
+	}
+	if !playerMoved {
+		t.Fatal("human play was not applied before the bot failure")
+	}
+}
+
+func TestAsyncBotFailureIsBroadcast(t *testing.T) {
+	bots := &gatedBotProvider{entered: make(chan struct{}), release: make(chan struct{}), failFirst: true}
+	close(bots.release)
+	s, sess, phone := startHumanBotFixture(t, 0, bots)
+	s.launch(func() { s.driveAsync(sess) })
+	frame := readDriverError(t, phone)
+	if frame["code"] != "internal" || frame["why"] == nil || frame["why"] == "" {
+		t.Fatalf("unexpected async error frame: %v", frame)
+	}
+	if bots.calls.Load() != 1 {
+		t.Fatalf("expected one failed bot decision, got %d", bots.calls.Load())
+	}
+}
+
+func TestHumanActionWaitsForPriorBotSnapshot(t *testing.T) {
+	bots := &gatedBotProvider{entered: make(chan struct{}), release: make(chan struct{})}
+	close(bots.release)
+	s, sess, phone := startHumanBotFixture(t, 0, bots)
+	watcher := &heldTurnObserver{entered: make(chan struct{}), release: make(chan struct{})}
+	release := sync.OnceFunc(func() { close(watcher.release) })
+	defer release()
+	sess.AddObserver(watcher)
+	s.launch(func() { s.driveAsync(sess) })
+	select {
+	case <-watcher.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("bot snapshot did not reach observer")
+	}
+	play := firstLegalPlay(t, sess, 0)
+	sendTest(t, phone, fmt.Sprintf(`{"v":0,"t":"action","move":{"play":%q}}`, play))
+	played := make(chan error, 1)
+	go func() {
+		for {
+			_, raw, err := phone.ReadMessage()
+			if err != nil {
+				played <- err
+				return
+			}
+			var frame struct {
+				Type string `json:"t"`
+				Seat int    `json:"seat"`
+			}
+			if err := json.Unmarshal(raw, &frame); err != nil {
+				played <- err
+				return
+			}
+			if frame.Type == protocol.TTrickPlayed && frame.Seat == 0 {
+				played <- nil
+				return
+			}
+		}
+	}()
+	select {
+	case err := <-played:
+		t.Fatalf("human action ran before prior snapshot completed: %v", err)
+	case <-time.After(time.Second):
+	}
+	release()
+	select {
+	case err := <-played:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("human action did not run after snapshot completed")
+	}
+}
+
+func TestRetiredSessionDropsDriverMutex(t *testing.T) {
+	s := startTestServer(t, Config{})
+	code := createTVRoom(t, s, "king")
+	sess := s.session(code)
+	driveMu := s.driveMutex(sess)
+	if driveMu == nil {
+		t.Fatal("active session has no driver mutex")
+	}
+	driveMu.Lock()
+	done := make(chan error, 1)
+	go func() { done <- s.driveSync(sess) }()
+	s.retireRoom(code)
+	s.mu.Lock()
+	_, retained := s.drivers[sess]
+	s.mu.Unlock()
+	if retained {
+		driveMu.Unlock()
+		t.Fatal("retired session retained a driver mutex")
+	}
+	if s.driveMutex(sess) != nil {
+		driveMu.Unlock()
+		t.Fatal("retired session acquired a new driver mutex")
+	}
+	driveMu.Unlock()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("retired session's driver did not stop")
+	}
+}
+
+func TestConcurrentDriverRequestsSerializeAndRetry(t *testing.T) {
 	s := startTestServer(t, Config{})
 	code := createTVRoom(t, s, "king")
 	room, err := s.hub.Room(code)
@@ -716,7 +949,7 @@ func TestConcurrentDriverRequestsCoalesceAndRetry(t *testing.T) {
 	firstDone := make(chan struct{})
 	go func() {
 		defer close(firstDone)
-		s.drive(sess)
+		s.driveAsync(sess)
 	}()
 	select {
 	case <-bots.entered:
@@ -726,18 +959,23 @@ func TestConcurrentDriverRequestsCoalesceAndRetry(t *testing.T) {
 	secondDone := make(chan struct{})
 	go func() {
 		defer close(secondDone)
-		s.drive(sess)
+		s.driveAsync(sess)
 	}()
 	select {
 	case <-secondDone:
-	case <-time.After(time.Second):
-		t.Fatal("concurrent request did not coalesce")
+		t.Fatal("concurrent driver ran before the first finished")
+	case <-time.After(200 * time.Millisecond):
 	}
 	release()
 	select {
 	case <-firstDone:
 	case <-time.After(10 * time.Second):
-		t.Fatal("coalesced driver did not finish")
+		t.Fatal("first driver did not finish")
+	}
+	select {
+	case <-secondDone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("queued driver did not finish")
 	}
 	if bots.calls.Load() < 2 {
 		t.Fatalf("pending request was lost after failure: %d calls", bots.calls.Load())

@@ -26,10 +26,6 @@ type connection struct {
 	boardWrites [3]sync.Mutex
 }
 
-type driverRun struct {
-	rerun bool
-}
-
 func (s *Server) serveWS(w http.ResponseWriter, r *http.Request) {
 	if origin := r.Header.Get("Origin"); origin != "" {
 		u, err := url.Parse(origin)
@@ -216,17 +212,19 @@ func (s *Server) retireRoom(code string) {
 		return
 	}
 	s.mu.Lock()
+	delete(s.drivers, s.sessions[code])
 	delete(s.sessions, code)
 	delete(s.tvRooms, code)
 	s.mu.Unlock()
 }
 
 func (s *Server) retireRoomLocked(room *hub.Room) {
-	_ = s.hub.Delete(room.Code)
 	s.mu.Lock()
+	delete(s.drivers, s.sessions[room.Code])
 	delete(s.sessions, room.Code)
 	delete(s.tvRooms, room.Code)
 	s.mu.Unlock()
+	_ = s.hub.Delete(room.Code)
 }
 
 // The caller holds the room's lobby fence through the subsequent operation.
@@ -271,17 +269,13 @@ func (s *Server) OnRoomEvent(code, eventType string, payload any) {
 			// A failed socket write can stop a running bot step; retry once
 			// the seat's transport has actually been detached.
 			if sess.HandIndex() >= 0 {
-				s.launch(func() { s.drive(sess) })
+				s.launch(func() { s.driveAsync(sess) })
 			}
 		case hub.SeatBot, hub.SeatGone:
 			_ = sess.ReleaseSeat(state.Seat)
 		}
 	case protocol.TSeatRescued:
-		s.launch(func() {
-			if sess.FillBots() == nil {
-				s.drive(sess)
-			}
-		})
+		s.launch(func() { s.driveAsync(sess) })
 	case protocol.TRoom:
 		if info, ok := payload.(protocol.Room); ok {
 			sess.ForwardRoomToObservers(info)
@@ -505,11 +499,22 @@ func (s *Server) dispatchBound(c *connection, msg any) {
 		fill := m.FillBots == nil || *m.FillBots
 		err = s.startRoomLocked(c.room, sess, seat, fill)
 	case *protocol.Action:
-		var applied bool
-		applied, err = sess.ApplyAction(seat, m.Move)
-		if err == nil && applied {
-			s.launch(func() { s.drive(sess) })
+		driveMu := s.driveMutex(sess)
+		if driveMu == nil {
+			err = hub.ErrNoRoom
+			break
 		}
+		driveMu.Lock()
+		if s.ctx.Err() != nil || s.session(c.room.Code) != sess {
+			err = hub.ErrNoRoom
+		} else {
+			var applied bool
+			applied, err = sess.ApplyAction(seat, m.Move)
+			if err == nil && applied {
+				err = s.drivePassErr(sess)
+			}
+		}
+		driveMu.Unlock()
 	case *protocol.Leave:
 		if sess.Phase() == live.PhaseLobby && sess.Observers() > 0 {
 			err = c.room.LeaveKeepingRoom(c.seat)
@@ -529,7 +534,7 @@ func (s *Server) dispatchBound(c *connection, msg any) {
 		if err == nil && sess.GameClosed() {
 			s.retireRoomLocked(c.room)
 		} else if err == nil {
-			s.launch(func() { s.drive(sess) })
+			s.launch(func() { s.driveAsync(sess) })
 		}
 	case *protocol.PresentationDone:
 		sess.AcknowledgePresentation(m.Turn)
@@ -564,63 +569,76 @@ func (s *Server) startRoomLocked(room *hub.Room, sess *live.Session, host int, f
 	err = sess.BeginRandom()
 	// A delivery error after the deal does not undo the started hand.
 	if err == nil || room.HandIndex() >= 0 {
-		s.launch(func() { s.drive(sess) })
+		s.launch(func() { s.driveAsync(sess) })
 	}
 	return err
 }
 
-func (s *Server) drive(sess *live.Session) {
-	s.driverMu.Lock()
+func (s *Server) driveMutex(sess *live.Session) *sync.Mutex {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.sessions[sess.Room().Code] != sess {
+		return nil
+	}
 	if s.drivers == nil {
-		s.drivers = make(map[*live.Session]*driverRun)
+		s.drivers = make(map[*live.Session]*sync.Mutex)
 	}
-	if running := s.drivers[sess]; running != nil {
-		running.rerun = true
-		s.driverMu.Unlock()
-		return
+	if s.drivers[sess] == nil {
+		s.drivers[sess] = &sync.Mutex{}
 	}
-	running := &driverRun{}
-	s.drivers[sess] = running
-	s.driverMu.Unlock()
+	return s.drivers[sess]
+}
 
-	for {
-		s.drivePass(sess)
-		s.driverMu.Lock()
-		if !running.rerun || s.ctx.Err() != nil {
-			delete(s.drivers, sess)
-			s.driverMu.Unlock()
-			return
-		}
-		running.rerun = false
-		s.driverMu.Unlock()
+func (s *Server) driveSync(sess *live.Session) error {
+	driveMu := s.driveMutex(sess)
+	if driveMu == nil {
+		return nil
+	}
+	driveMu.Lock()
+	defer driveMu.Unlock()
+	if s.ctx.Err() != nil || s.session(sess.Room().Code) != sess {
+		return nil
+	}
+	if err := sess.FillBots(); err != nil {
+		return err
+	}
+	return s.drivePassErr(sess)
+}
+
+func (s *Server) driveAsync(sess *live.Session) {
+	if err := s.driveSync(sess); err != nil && s.ctx.Err() == nil && s.session(sess.Room().Code) == sess {
+		// The protocol package has no internal-error constant; this wire code
+		// is kept local until the shared protocol gains one.
+		_ = sess.Room().Broadcast(protocol.Error{Code: "internal", Why: "bot_driver_failed"})
 	}
 }
 
-func (s *Server) drivePass(sess *live.Session) {
+func (s *Server) drivePassErr(sess *live.Session) error {
 	// Check retirement and shutdown between bot moves, not only between hands.
 	steps := 0
 	for s.ctx.Err() == nil {
 		if s.session(sess.Room().Code) != sess {
-			return
+			return nil
 		}
 		if sess.Phase() == live.PhaseHandEnd {
 			if err := sess.PlayNextHand(); err != nil {
-				return
+				return err
 			}
 			steps = 0
 		}
 		if err := sess.Step(); err != nil {
-			return
+			return err
 		}
 		if sess.Phase() == live.PhaseHandEnd {
 			continue
 		}
 		if !sess.BotTurn() {
-			return
+			return nil
 		}
 		steps++
 		if steps >= live.MaxStepsPerHand {
-			return
+			return errors.New("bot step limit exceeded")
 		}
 	}
+	return nil
 }
