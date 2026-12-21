@@ -1566,6 +1566,7 @@ export function mountShell(ctx) {
   /** Create a bot-filled table and start it when its room arrives. */
   function quickPlay(game) {
     if (!['sueca', 'king'].includes(game) || C.client.seat !== null || S.arrived || S.quickPlayPending) return;
+    cancelTVCreate();
     if (accountState.probePending) {
       accountState.afterProbe(() => quickPlay(game));
       return;
@@ -1575,6 +1576,7 @@ export function mountShell(ctx) {
   }
 
   function createRoom(game = 'king', extra = null) {
+    cancelTVCreate();
     if (accountState.probePending) {
       accountState.afterProbe(() => createRoom(game, extra));
       return true;
@@ -1712,16 +1714,21 @@ export function mountShell(ctx) {
 
   function renderTVCreate(game) {
     const focused = C.doc.activeElement;
-    const act = focused?.dataset?.act;
-    const focusGame = focused?.dataset?.game;
+    const inside = Boolean(focused && C.app.contains?.(focused));
+    const act = inside ? focused.dataset?.act : null;
+    const focusGame = inside ? focused.dataset?.game : null;
+    const id = inside ? focused.getAttribute?.('id') : null;
+    const href = inside && focused.tagName === 'A' ? focused.getAttribute?.('href') : null;
+    const fallback = !focused || focused === C.doc.body || (!inside && focused.isConnected === false);
     render();
-    if (C.doc.activeElement !== C.doc.body) return;
-    if (focused === C.doc.body || (act === 'tv-game' && focusGame === game)) {
-      C.app.querySelector(`[data-act="tv-game"][data-game="${game}"]`)?.focus?.();
-    } else if (/^[a-z0-9-]+$/i.test(act ?? '')) {
-      const gameSelector = /^[a-z0-9-]+$/i.test(focusGame ?? '') ? `[data-game="${focusGame}"]` : '';
-      C.app.querySelector(`[data-act="${act}"]${gameSelector}`)?.focus?.();
-    }
+    if (C.doc.activeElement && C.doc.activeElement !== C.doc.body) return;
+    let target = null;
+    if (id) target = [...C.app.querySelectorAll('[id]')].find((node) => node.getAttribute('id') === id);
+    if (!target && act) target = [...C.app.querySelectorAll('[data-act]')].find((node) =>
+      node.dataset?.act === act && (!focusGame || node.dataset?.game === focusGame));
+    if (!target && href) target = [...C.app.querySelectorAll('a[href]')].find((node) => node.getAttribute('href') === href);
+    if (!target && fallback) target = C.app.querySelector(`[data-act="tv-game"][data-game="${game}"]`);
+    target?.focus?.();
   }
 
   async function createTVRoom(game) {
@@ -1740,7 +1747,8 @@ export function mountShell(ctx) {
       if (!current() || S.screen !== 'home') return;
       if (!response.ok) throw new Error('room unavailable');
       const data = await response.json();
-      if (!current() || S.screen !== 'home') return;
+      if (!current() || S.screen !== 'home' || S.quickPlayPending || C.client.pending
+        || C.client.room.code || C.client.seat !== null) return;
       const code = parseRoomCode(data?.code);
       if (!code) throw new Error('invalid room');
       S.code = code;
@@ -1786,6 +1794,7 @@ export function mountShell(ctx) {
 
   /** join {code} (§3) — persona step comes after seat_assigned. */
   function joinRoom() {
+    cancelTVCreate();
     if (accountState.probePending) {
       accountState.afterProbe(joinRoom);
       return;
