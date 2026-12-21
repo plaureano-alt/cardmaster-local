@@ -343,7 +343,7 @@ export function mountShell(ctx) {
     clearHome: () => { homeData = null; } });
   const screens = SCREENS.concat(online.additionalScreens());
   let homeData = null, homeEpoch = 0, homeStatus = 'idle', homeRetryTimer = null, disposed = false, tvEpoch = 0;
-  let tvCreateEpoch = 0, tvCreateAbort = null;
+  let tvCreateEpoch = 0, tvCreateAbort = null, tvCreateGame = null;
   function clearHomeRetry() {
     if (homeRetryTimer !== null) (C.doc.defaultView?.clearTimeout || clearTimeout)(homeRetryTimer);
     homeRetryTimer = null;
@@ -1707,9 +1707,13 @@ export function mountShell(ctx) {
     if (!tvCreateAbort) return;
     tvCreateEpoch += 1;
     const controller = tvCreateAbort;
+    const game = tvCreateGame;
+    const repaint = S.tvPending && S.screen === 'home' && !disposed;
     tvCreateAbort = null;
+    tvCreateGame = null;
     S.tvPending = false;
     controller.abort();
+    if (repaint) renderTVCreate(game);
   }
 
   function renderTVCreate(game) {
@@ -1732,10 +1736,12 @@ export function mountShell(ctx) {
   }
 
   async function createTVRoom(game) {
-    if (S.tvPending || !['king', 'sueca', 'bridge'].includes(game)) return;
+    if (S.tvPending || S.quickPlayPending || C.client.pending || C.client.room.code
+      || C.client.seat !== null || !['king', 'sueca', 'bridge'].includes(game)) return;
     const epoch = ++tvCreateEpoch;
     const controller = new AbortController();
     tvCreateAbort = controller;
+    tvCreateGame = game;
     const current = () => epoch === tvCreateEpoch && !disposed;
     S.tvPending = true;
     S.notice = '';
@@ -1766,6 +1772,7 @@ export function mountShell(ctx) {
     } finally {
       if (current()) {
         tvCreateAbort = null;
+        tvCreateGame = null;
         S.tvPending = false;
         if (S.screen === 'tv-room') renderLocalRoom();
         else if (S.screen === 'home') renderTVCreate(game);
