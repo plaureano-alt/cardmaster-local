@@ -47,7 +47,7 @@ import {
   HOME_MENU, LOBBY_SETUP_ROWS, errorNotice, leaveReset, needsLeaveConfirmation, validateNick,
 } from './lobby-menu.mjs';
 import { ROOMS_PAGE_LIMIT, botLevelKey, botNameKey, difficultyLabel, joinFailurePage, mergeRoomsPage } from './table-list.mjs';
-import { botDifficulties, buildDefaultSeatPlan, inviteURL, tableName, whatsappAvailable, whatsappInviteURL, whatsappShareHref } from './room-setup.mjs';
+import { botDifficulties, buildDefaultSeatPlan, tableName } from './room-setup.mjs';
 import { createFeatureBridge, extraPickerBots, leaderboardRowName, seatRatingText, storageBannerMarkup } from './local-features.mjs';
 import { qrSVG } from './invite-qr.mjs';
 import { seatIdentitySVG } from './seat-icons.mjs';
@@ -297,15 +297,6 @@ export function mountShell(ctx) {
   // alongside cardmaster.settings), so a returning user re-meets their name.
   const personaStore = C.personaStore || new PersonaStore(resolveStorage(C));
 
-  /** Open a WhatsApp intent using the available browser navigation API. */
-  function openWhatsApp(text) {
-    const win = C.doc.defaultView;
-    if (!whatsappAvailable(win, C.doc)) return;
-    const href = whatsappShareHref(text);
-    if (typeof win.open === 'function') win.open(href, '_blank', 'noopener');
-    else win.location.assign(href);
-  }
-
   /** UI state (settings live in core.SettingsStore, persona in PersonaStore). */
   const S = {
     screen: 'home',
@@ -332,7 +323,7 @@ export function mountShell(ctx) {
     browseSent: false,
     joinAfter: null,
     staleList: false,
-    leaderboard: { game: 'king', origin: 'host', rows: [], window: [], me: '', pending: false, sent: false },
+    leaderboard: { game: 'king', origin: 'host', rows: [], window: [], me: '', cachedAt: '', pending: false, sent: false },
     /** the mounted table surface + King HUD (playing screen), with their teardown */
     tableRef: null,
     hudRef: null,
@@ -342,21 +333,28 @@ export function mountShell(ctx) {
   const features = (ctx.createFeatureBridge ?? createFeatureBridge)(ctx);
   const accountState = features.accountState;
   const online = features.createShellOnlineController({ C, S, panel, notice, render, createRoom, ensureConnected, go,
-    activeGame, loc, openWhatsApp, accountState, nickForWire, errorNotice, ctx, unmountTable,
+    activeGame, loc, accountState, nickForWire, errorNotice, ctx, unmountTable,
     syncCompactTable, openSettings, authClient: features.authClient, personaStore, fetchHome,
     clearHome: () => { homeData = null; } });
   const screens = SCREENS.concat(online.additionalScreens());
-  let homeData = null, homeEpoch = 0, homeStatus = 'idle';
+  let homeData = null, homeEpoch = 0, homeStatus = 'idle', homeRetryTimer = null, disposed = false;
+  function clearHomeRetry() {
+    if (homeRetryTimer !== null) (C.doc.defaultView?.clearTimeout || clearTimeout)(homeRetryTimer);
+    homeRetryTimer = null;
+  }
   function isLocalMode() { return Boolean(features.localOnly || homeData?.local_mode); }
   function renderLocalRoom() {
     const focusedAct = C.doc.activeElement?.dataset?.act;
     render();
-    if (!['retry-lan', 'copy-link'].includes(focusedAct) || S.screen !== 'room'
+    if (!/^[a-z0-9-]+$/i.test(focusedAct ?? '') || S.screen !== 'room'
       || S.botPicker || S.lobbyHelpOpen || settingsOpen()) return;
     (C.app.querySelector(`[data-act="${focusedAct}"]`) || C.app.querySelector('[data-act="retry-lan"]'))?.focus?.();
   }
-  async function fetchHome() {
+  async function fetchHome(isRetry = false) {
+    if (disposed) return;
+    clearHomeRetry();
     const fetcher = C.doc.defaultView?.fetch?.bind(C.doc.defaultView);
+    const requestedScreen = S.screen;
     const epoch = ++homeEpoch, revision = accountState.revision;
     const current = () => epoch === homeEpoch && revision === accountState.revision;
     homeStatus = 'loading';
@@ -369,6 +367,12 @@ export function mountShell(ctx) {
       if (!current()) return;
       homeData = data;
       homeStatus = 'loaded';
+      if (!isRetry && data?.local_mode && data?.syncing === true && S.screen === requestedScreen) {
+        homeRetryTimer = (C.doc.defaultView?.setTimeout || setTimeout)(() => {
+          homeRetryTimer = null;
+          void fetchHome(true);
+        }, 1200);
+      }
       if (S.screen === 'home') {
         // A refreshed bulletin replaces its buttons; keep keyboard focus on the rank if still there.
         const focused = C.doc.activeElement;
@@ -508,8 +512,8 @@ export function mountShell(ctx) {
         // One focusable body scrolls vertically only; title, Refresh and Close stay pinned.
         bodyClass: 'leaderboard-scroll',
         footer: `<button class="btn ghost" type="button" data-act="refresh-top10"${S.leaderboard.pending ? ' disabled' : ''}>${esc(C.T('lob.refresh'))}</button>`,
-        body: (isLocalMode() && homeData?.cached_at
-          ? `<p class="note">${esc(C.T('loc.cached_at', { time: homeData.cached_at }))}</p>` : '') + (rows
+        body: (isLocalMode() && (S.leaderboard.cachedAt || homeData?.cached_at)
+          ? `<p class="note">${esc(C.T('loc.cached_at', { time: S.leaderboard.cachedAt || homeData.cached_at }))}</p>` : '') + (rows
           ? `<table class="leaderboard"><thead><tr>` +
             `<th scope="col">${esc(C.T('lb.rank'))}</th><th scope="col">${esc(C.T('lb.name'))}</th><th scope="col">${esc(C.T('lb.rating'))}</th><th scope="col">${esc(C.T('lb.games_played'))}</th>` +
             `</tr></thead><tbody>${rows}</tbody></table>`
@@ -788,14 +792,7 @@ export function mountShell(ctx) {
         + `<div class="linkrow"><input type="text" id="fLink" readonly value="${esc(link)}" aria-label="${esc(C.T('room.invite'))}">`
         + `<button class="btn ghost sm copy-link" type="button" data-act="copy-link">${esc(C.T('room.copy_link'))}</button></div>${retry}</div>`;
     }
-    const link = inviteURL(loc.href, code);
-    return `<div class="setup-share-controls">` +
-      `<div class="linkrow"><input type="text" id="fLink" readonly value="${esc(link)}" aria-label="${esc(C.T('room.invite'))}">` +
-      `<button class="btn ghost sm copy-link" type="button" data-act="copy-link" aria-label="${esc(C.T('room.copy_link'))}" title="${esc(C.T('room.copy_link'))}"><svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg></button></div>` +
-      `<button class="btn whatsapp-share" type="button" data-act="whatsapp-invite"${whatsappAvailable(C.doc.defaultView, C.doc) ? '' : ' disabled'}>${esc(C.T('room.invite_whatsapp'))}</button>` +
-      `<div class="switchrow setup-private-row"><span class="note">${esc(C.T('room.private_label'))}</span>` +
-      `<button class="private-toggle" type="button" data-act="room-visibility" role="switch" aria-checked="${C.client.room.private}" aria-label="${esc(C.T(C.client.room.private ? 'room.make_public' : 'room.make_private'))}"><span aria-hidden="true"></span></button></div>` +
-      `</div>`;
+    return online.onlineInviteMarkup(code);
   }
 
   /** Sober badge with a separator only when present; never infer from game id. */
@@ -1041,6 +1038,7 @@ export function mountShell(ctx) {
   /** @param {string} next @returns {string} */
   function go(next) {
     if (!screens.includes(next)) return S.screen;
+    if (next !== S.screen) clearHomeRetry();
     const enteringRoom = next === 'room' && S.screen !== 'room';
     if (next !== 'room') {
       S.lobbyHelpOpen = false;
@@ -1453,11 +1451,6 @@ export function mountShell(ctx) {
         go(S.personaReturn);
         break;
       }
-      case 'whatsapp-invite': {
-        const link = whatsappInviteURL(loc.href, C.client.room.code || S.code, C.doc.documentElement.lang);
-        if (link) openWhatsApp(C.T('room.whatsapp_invite_text', { url: link }));
-        break;
-      }
       case 'copy-link': {
         const input = C.doc.getElementById('fLink');
         if (input) {
@@ -1624,6 +1617,7 @@ export function mountShell(ctx) {
     S.leaderboard.rows = [];
     S.leaderboard.window = [];
     S.leaderboard.me = '';
+    S.leaderboard.cachedAt = '';
     S.notice = '';
     go('leaderboard');
     try {
@@ -1976,6 +1970,7 @@ export function mountShell(ctx) {
     S.leaderboard.rows = msg.rows.slice(0, 10);
     // #347: a viewer can own ranked bots without a personal human rating.
     S.leaderboard.me = typeof msg.me === 'string' ? msg.me : '';
+    S.leaderboard.cachedAt = typeof msg.cached_at === 'string' ? msg.cached_at : '';
     S.leaderboard.window = Array.isArray(msg.window) ? msg.window : [];
     render();
   });
@@ -2016,6 +2011,7 @@ export function mountShell(ctx) {
     screens,
     personaStore,
     nickForWire,
+    unmount: () => { disposed = true; homeEpoch++; clearHomeRetry(); },
   };
 }
 

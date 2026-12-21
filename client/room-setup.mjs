@@ -1,5 +1,5 @@
 // Pure create/invite models; the host is always the human in seat zero.
-import { parseRoomCode } from './core.mjs';
+import { parseRoomCode } from './room-code.mjs';
 
 /** Every bot tier any plugin can seat, including ones we do not offer yet.
  * One bot per game: `bot_gptk` is King's BotGPTK, `bot_gpts` is Sueca's BotGPTS,
@@ -68,24 +68,6 @@ export function inviteURL(href, code) {
   url.hash = `room=${normalized}`;
   return url.href;
 }
-
-/** Build a crawler-visible waiting-room invite. */
-export function whatsappInviteURL(href, code, lang) {
-  const normalized = parseRoomCode(code);
-  if (!normalized) return '';
-  const url = new URL('/', href);
-  url.searchParams.set('join', normalized);
-  url.searchParams.set('lang', lang);
-  return url.href;
-}
-
-/** WhatsApp share intent with an encoded message. */
-export function whatsappShareHref(text) {
-  return `https://wa.me/?text=${encodeURIComponent(text)}`;
-}
-
-/** Availability depends on connectivity and an interactive navigation API. */
-export { whatsappAvailable } from './local-features.mjs';
 
 /** Keep the scanned destination byte-identical to the copied destination.
  * @param {string} href

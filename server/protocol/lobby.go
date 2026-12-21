@@ -126,9 +126,10 @@ type LeaderboardEntry struct {
 // Leaderboard answers ReqLeaderboard.
 type Leaderboard struct {
 	Envelope
-	Game  string             `json:"game"`
-	Rows  []LeaderboardEntry `json:"rows"`
-	Total int                `json:"total,omitempty"` // full ranking size, including bots
+	Game     string             `json:"game"`
+	Rows     []LeaderboardEntry `json:"rows"`
+	CachedAt string             `json:"cached_at,omitempty"`
+	Total    int                `json:"total,omitempty"` // full ranking size, including bots
 	// Me is the asker's own rating key when the socket is logged in and ranked
 	// in this game; clients highlight that row. Absent otherwise.
 	Me string `json:"me,omitempty"`

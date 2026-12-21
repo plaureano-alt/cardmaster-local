@@ -33,6 +33,7 @@ export function createFeatureBridge() {
 export function createShellOnlineController() {
   return {
     competitionView: () => '',
+    onlineInviteMarkup: () => '',
     competitionPick: () => false,
     competitionAction: () => false,
     shareAction: () => false,

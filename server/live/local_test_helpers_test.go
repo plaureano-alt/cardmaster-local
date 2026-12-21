@@ -32,20 +32,6 @@ func (menuBot) Decide(_ any, legal any) (map[string]any, error) {
 	return nil, fmt.Errorf("empty menu")
 }
 
-func silentPrice(t *testing.T, code string) *Session {
-	t.Helper()
-	s := beginAtAuctionHand(t)
-	if err := s.applyBidLocked(s.table.Auction.Current(), code); err != nil {
-		t.Fatal(err)
-	}
-	for !s.table.Auction.Closed() {
-		if err := s.applyPassLocked(s.table.Auction.Current()); err != nil {
-			t.Fatal(err)
-		}
-	}
-	return s
-}
-
 func exhaustLiveOffers(t *testing.T, s *Session) {
 	t.Helper()
 	for len(s.table.Auction.Active()) > 0 {

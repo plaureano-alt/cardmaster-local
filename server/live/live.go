@@ -1587,7 +1587,6 @@ func (s *Session) startNewGame(beneficiadoBase int) error {
 	s.hand = -1
 	s.table = nil
 	s.sueca = nil
-	s.clearBridgePrebuiltBoardsLocked()
 	s.bridge = nil
 	s.beneficiado = -1
 	s.declarer = -1
