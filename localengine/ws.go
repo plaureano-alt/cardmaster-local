@@ -68,6 +68,10 @@ func (s *Server) serveWS(w http.ResponseWriter, r *http.Request) {
 			}
 			continue
 		}
+		if _, ok := msg.(*protocol.ReqLeaderboard); ok {
+			s.dispatch(state, msg)
+			continue
+		}
 		if state.room != nil && state.seat != nil {
 			state.room.LockLobby()
 			used := state.room.UseConnection(state.seat, c, func() { s.dispatch(state, msg) })
@@ -103,6 +107,23 @@ func (s *Server) session(code string) *live.Session {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.sessions[code]
+}
+
+func (s *Server) retireRoom(code string) {
+	_ = s.hub.Delete(code)
+	s.mu.Lock()
+	delete(s.sessions, code)
+	s.mu.Unlock()
+}
+
+// The caller holds the lobby fence, so a new occupation cannot race retirement.
+func (s *Server) retireIfUnowned(room *hub.Room) {
+	for i := 0; i < room.SeatCount(); i++ {
+		if room.SeatHasOwner(i) {
+			return
+		}
+	}
+	s.retireRoom(room.Code)
 }
 
 func (s *Server) OnRoomEvent(code, eventType string, payload any) {
@@ -146,13 +167,27 @@ func (s *Server) dispatch(c *connection, msg any) {
 			fail(c.conn, protocol.ErrCodeUnknownType)
 			return
 		}
+		call := s.startTopRefresh(game)
+		timer := time.NewTimer(3 * time.Second)
+		var fresh *protocol.Leaderboard
+		select {
+		case <-call.done:
+			if call.err == nil {
+				fresh = &call.board
+			}
+		case <-timer.C:
+		case <-s.ctx.Done():
+		}
+		timer.Stop()
 		s.cacheMu.RLock()
 		board := s.cache.Top10[game]
-		board.Rows = append([]protocol.LeaderboardEntry{}, board.Rows...)
 		s.cacheMu.RUnlock()
+		if fresh != nil {
+			board = *fresh
+		}
+		board.Rows = append([]protocol.LeaderboardEntry{}, board.Rows...)
 		board.Game = game
 		send(c.conn, board)
-		s.launch(func() { s.refreshTop(game) })
 	case *protocol.RoomList:
 		rows := []protocol.RoomSummary{}
 		cursors := []string{}
@@ -213,7 +248,7 @@ func (s *Server) dispatch(c *connection, msg any) {
 			name = live.SanitizeRoomName(*m.Name)
 		}
 		if err = room.ConfigureLobby(live.Seats, name, m.Private, m.Bots, m.SeatPlan...); err != nil {
-			_ = s.hub.Delete(room.Code)
+			s.retireRoom(room.Code)
 			failErr(c.conn, err)
 			return
 		}
@@ -222,7 +257,9 @@ func (s *Server) dispatch(c *connection, msg any) {
 		s.mu.Lock()
 		s.sessions[room.Code] = sess
 		s.mu.Unlock()
-		s.bind(c, room, sess, m.Nick)
+		if !s.bind(c, room, sess, m.Nick) {
+			s.retireRoom(room.Code)
+		}
 	case *protocol.Join:
 		if c.taken || c.watching != nil {
 			fail(c.conn, protocol.ErrCodeAlreadyInRoom)
@@ -282,22 +319,23 @@ func (s *Server) dispatch(c *connection, msg any) {
 	}
 }
 
-func (s *Server) bind(c *connection, room *hub.Room, sess *live.Session, nick string) {
+func (s *Server) bind(c *connection, room *hub.Room, sess *live.Session, nick string) bool {
 	if sess == nil {
 		fail(c.conn, protocol.ErrCodeIllegal)
-		return
+		return false
 	}
 	room.LockLobby()
 	defer room.UnlockLobby()
 	seat, _, err := room.Join(live.Seats, c.conn)
 	if err != nil {
 		failErr(c.conn, err)
-		return
+		return false
 	}
 	c.room, c.seat, c.taken = room, seat, true
 	_ = sess.ClaimSeat(seat.Index)
 	_, _ = sess.SetNick(seat.Index, nick)
 	_ = room.SendToSeat(seat.Index, sess.StateFor(seat.Index))
+	return true
 }
 
 func (s *Server) dispatchBound(c *connection, msg any) {
@@ -362,12 +400,15 @@ func (s *Server) dispatchBound(c *connection, msg any) {
 			if c.room.SeatState(seat) == hub.SeatBot {
 				send(c.conn, protocol.SeatRescued{Seat: seat, Reason: protocol.RescueLeft})
 			}
+			s.retireIfUnowned(c.room)
 		}
 	case *protocol.ReqScoresheet:
 		err = sess.SendScoresheet()
 	case *protocol.RematchAnswer:
 		err = sess.HandleRematch(seat, m.Accept)
-		if err == nil {
+		if err == nil && sess.GameClosed() {
+			s.retireRoom(c.room.Code)
+		} else if err == nil {
 			s.launch(func() { s.drive(sess) })
 		}
 	case *protocol.PresentationDone:
@@ -383,6 +424,9 @@ func (s *Server) dispatchBound(c *connection, msg any) {
 
 func (s *Server) drive(sess *live.Session) {
 	for s.ctx.Err() == nil {
+		if s.session(sess.Room().Code) != sess {
+			return
+		}
 		if sess.Phase() == live.PhaseHandEnd {
 			if err := sess.PlayNextHand(); err != nil {
 				return

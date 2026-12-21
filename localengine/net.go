@@ -6,10 +6,10 @@ import (
 )
 
 func (s *Server) LANURLs() []string {
-	urls := []string{}
-	if s.cfg.LocalhostOnly {
-		return urls
+	if s.cfg.LocalhostOnly || s.listener.Addr().(*net.TCPAddr).IP.IsLoopback() {
+		return nil
 	}
+	urls := []string{}
 	ifaces, err := net.Interfaces()
 	if err != nil {
 		return urls

@@ -12,8 +12,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -281,5 +283,216 @@ func TestStartEvictsOverBudgetUnreferencedAssets(t *testing.T) {
 	data, err := io.ReadAll(resp.Body)
 	if err != nil || !strings.Contains(string(data), "preserved") {
 		t.Fatalf("cached home was lost: %s, %v", data, err)
+	}
+}
+
+func TestStartupRemovesStaleTemps(t *testing.T) {
+	dir := t.TempDir()
+	assets := filepath.Join(dir, "assets")
+	if err := os.Mkdir(assets, 0700); err != nil {
+		t.Fatal(err)
+	}
+	paths := []string{
+		filepath.Join(dir, "cache.json.tmp-old"),
+		filepath.Join(dir, ".cache-1234"),
+		filepath.Join(assets, "thumbnail.tmp-old"),
+	}
+	for _, path := range paths {
+		if err := os.WriteFile(path, []byte("stale"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	startTestServer(t, Config{CacheDir: dir})
+	for _, path := range paths {
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			t.Errorf("stale temp not removed: %s (%v)", path, err)
+		}
+	}
+}
+
+func TestAtomicWriteIncludesTempInBudget(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "assets"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "cache.json")
+	old := bytes.Repeat([]byte("a"), 1500000)
+	if err := os.WriteFile(path, old, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := atomicWrite(path, bytes.Repeat([]byte("b"), 700000)); err == nil {
+		t.Fatal("atomic write accepted data that exceeds the budget while staged")
+	}
+	got, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(got, old) {
+		t.Fatal("refused write changed the original")
+	}
+	if err := atomicWrite(path, bytes.Repeat([]byte("c"), 300000)); err != nil {
+		t.Fatalf("write within budget: %v", err)
+	}
+	var total int64
+	if err := filepath.Walk(dir, func(_ string, info os.FileInfo, err error) error {
+		if err == nil && !info.IsDir() {
+			total += info.Size()
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if total >= 2*1024*1024 {
+		t.Fatalf("cache exceeds budget: %d", total)
+	}
+}
+
+func TestStartRejectsOverBudgetOtherFilesWithoutRemovingThem(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "other.bin")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(2 * 1024 * 1024); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Start(Config{Addr: "127.0.0.1:0", CacheDir: dir, UpstreamOrigin: "http://127.0.0.1:1", UpstreamWS: "ws://127.0.0.1:1"})
+	if err == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = s.Close(ctx)
+		t.Fatal("accepted a cache directory already over budget")
+	}
+	if info, err := os.Stat(path); err != nil || info.Size() != 2*1024*1024 {
+		t.Fatalf("other file changed: %v", err)
+	}
+}
+
+func TestCacheBudgetIncludesActiveTempFile(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "assets"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "cache.json")
+	data := bytes.Repeat([]byte("x"), 1000000)
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		for i := 0; i < 16; i++ {
+			if err := atomicWrite(path, data); err != nil {
+				done <- err
+				return
+			}
+		}
+		done <- nil
+	}()
+	observed := false
+	for {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var total int64
+		for _, entry := range entries {
+			if entry.IsDir() {
+				continue
+			}
+			info, err := entry.Info()
+			if os.IsNotExist(err) {
+				continue
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			total += info.Size()
+			observed = observed || strings.Contains(entry.Name(), ".tmp")
+		}
+		if total >= 2*1024*1024 {
+			t.Fatalf("cache including temporary file reached %d bytes", total)
+		}
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !observed {
+				t.Fatal("did not observe an active temporary file")
+			}
+			return
+		default:
+		}
+	}
+}
+
+func TestCacheWriteWorker(t *testing.T) {
+	dir := os.Getenv("CM_CACHE_WORKER")
+	if dir == "" {
+		return
+	}
+	if err := atomicWrite(filepath.Join(dir, "assets", "worker.jpg"), []byte("worker")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCacheLockAcrossProcesses(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "assets"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := acquireCacheLock(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var once sync.Once
+	defer once.Do(unlock)
+	run := func() error {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestCacheWriteWorker$")
+		cmd.Env = []string{"CM_CACHE_WORKER=" + dir}
+		if root := os.Getenv("SystemRoot"); root != "" {
+			cmd.Env = append(cmd.Env, "SystemRoot="+root)
+		}
+		return cmd.Run()
+	}
+	if err := run(); err == nil {
+		t.Fatal("other process wrote while the cache was locked")
+	}
+	once.Do(unlock)
+	if err := run(); err != nil {
+		t.Fatalf("other process could not write after unlock: %v", err)
+	}
+}
+
+func TestStartupDoesNotCleanActiveTemp(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "assets"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := acquireCacheLock(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var once sync.Once
+	defer once.Do(unlock)
+	path := filepath.Join(dir, ".cache.tmp-active")
+	if err := os.WriteFile(path, []byte("active"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Start(Config{Addr: "127.0.0.1:0", CacheDir: dir, UpstreamOrigin: "http://127.0.0.1:1", UpstreamWS: "ws://127.0.0.1:1"})
+	if err == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = s.Close(ctx)
+		t.Fatal("opened cache during an active transaction")
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("active temp was removed: %v", err)
+	}
+	once.Do(unlock)
+	startTestServer(t, Config{CacheDir: dir})
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("stale temp remained: %v", err)
 	}
 }

@@ -317,10 +317,10 @@ func TestTimeoutRescueStaysBotOnNextHand(t *testing.T) {
 	_ = peer.Close()
 	sess := s.session(code)
 	deadline := time.Now().Add(5 * time.Second)
-	for sess.Room().SeatState(seat) != "bot" && time.Now().Before(deadline) {
+	for (sess.Room().SeatState(seat) != "bot" || sess.Actor(seat) != "bot") && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
-	if sess.Room().SeatState(seat) != "bot" {
+	if sess.Room().SeatState(seat) != "bot" || sess.Actor(seat) != "bot" {
 		t.Fatal("seat was not rescued")
 	}
 	if err := sess.FillBots(); err != nil {
@@ -329,4 +329,91 @@ func TestTimeoutRescueStaysBotOnNextHand(t *testing.T) {
 	if got := sess.Actor(seat); got != "bot" {
 		t.Fatalf("rescued seat after refill = %q", got)
 	}
+}
+
+func TestLoopbackBindHasNoLANURLs(t *testing.T) {
+	for _, addr := range []string{"127.0.0.1:0", "[::1]:0"} {
+		t.Run(addr, func(t *testing.T) {
+			probe, err := net.Listen("tcp", addr)
+			if err != nil {
+				t.Skipf("loopback unavailable: %v", err)
+			}
+			_ = probe.Close()
+			s := startTestServer(t, Config{Addr: addr})
+			if got := s.LANURLs(); got != nil {
+				t.Fatalf("loopback server advertised LAN URLs: %v", got)
+			}
+		})
+	}
+}
+
+func TestSessionEvictedAfterLastPlayerLeaves(t *testing.T) {
+	for _, playing := range []bool{false, true} {
+		t.Run(fmt.Sprintf("playing=%v", playing), func(t *testing.T) {
+			s := startTestServer(t, Config{})
+			host := dialTest(t, s)
+			sendTest(t, host, `{"v":0,"t":"room_create","game":"king"}`)
+			readUntil(t, host, "seat_assigned")
+			code := readUntil(t, host, "room")["code"].(string)
+			peer := dialTest(t, s)
+			sendTest(t, peer, fmt.Sprintf(`{"v":0,"t":"join","code":%q}`, code))
+			readUntil(t, peer, "seat_assigned")
+			if playing {
+				sendTest(t, host, `{"v":0,"t":"room_start"}`)
+				readUntil(t, host, "hand_started")
+			}
+			sendTest(t, peer, `{"v":0,"t":"leave"}`)
+			sendTest(t, host, `{"v":0,"t":"leave"}`)
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				s.mu.Lock()
+				count := len(s.sessions)
+				s.mu.Unlock()
+				_, err := s.hub.Room(code)
+				if count == 0 && err != nil {
+					return
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			s.mu.Lock()
+			count := len(s.sessions)
+			s.mu.Unlock()
+			t.Fatalf("session count after players leave: %d", count)
+		})
+	}
+}
+
+func TestFailedCreationDoesNotLeaveSession(t *testing.T) {
+	s := startTestServer(t, Config{})
+	c := dialTest(t, s)
+	sendTest(t, c, `{"v":0,"t":"room_create","game":"king","seat_plan":[{"seat":0,"mode":"bot"},{"seat":1,"mode":"bot"},{"seat":2,"mode":"bot"},{"seat":3,"mode":"bot"}]}`)
+	type reply struct {
+		data []byte
+		err  error
+	}
+	ch := make(chan reply, 1)
+	go func() {
+		_, data, err := c.ReadMessage()
+		ch <- reply{data, err}
+	}()
+	select {
+	case got := <-ch:
+		var msg map[string]any
+		if got.err != nil || json.Unmarshal(got.data, &msg) != nil || msg["t"] != "error" {
+			t.Fatalf("expected rejected creation: %s (%v)", got.data, got.err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("creation did not finish")
+	}
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		s.mu.Lock()
+		count := len(s.sessions)
+		s.mu.Unlock()
+		if count == 0 && s.hub.Count() == 0 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("failed creation retained a room or session")
 }

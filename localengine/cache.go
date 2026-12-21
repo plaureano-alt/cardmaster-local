@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"cardmaster-local/server/protocol"
@@ -23,10 +24,14 @@ import (
 
 const cacheLimit = 2 * 1024 * 1024
 
+// Serialize local transactions; an advisory file lock also fences other processes.
+var cacheFilesMu sync.Mutex
+
 type cacheData struct {
 	HomeEN   json.RawMessage                 `json:"home_en"`
 	HomePT   json.RawMessage                 `json:"home_pt"`
 	Top10    map[string]protocol.Leaderboard `json:"top10"`
+	AssetMap map[string]string               `json:"asset_map,omitempty"`
 	CachedAt string                          `json:"cached_at"`
 }
 
@@ -35,6 +40,16 @@ var assetPattern = regexp.MustCompile(`^[a-f0-9]{64}\.(png|jpg|jpeg|webp|svg)$`)
 func validAssetName(name string) bool { return assetPattern.MatchString(name) }
 
 func (s *Server) loadCache() error {
+	cacheFilesMu.Lock()
+	defer cacheFilesMu.Unlock()
+	unlock, err := acquireCacheLock(s.cfg.CacheDir)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err := cleanTemps(s.cfg.CacheDir); err != nil {
+		return err
+	}
 	cachePath := filepath.Join(s.cfg.CacheDir, "cache.json")
 	var data []byte
 	info, err := os.Lstat(cachePath)
@@ -65,7 +80,6 @@ func (s *Server) loadCache() error {
 		size int64
 		mod  time.Time
 	}
-	var total = int64(len(data))
 	var files []candidate
 	for _, entry := range entries {
 		info, err := entry.Info()
@@ -75,8 +89,11 @@ func (s *Server) loadCache() error {
 		if !info.Mode().IsRegular() {
 			return fmt.Errorf("invalid asset entry")
 		}
-		total += info.Size()
 		files = append(files, candidate{entry.Name(), info.Size(), info.ModTime()})
+	}
+	total, err := cacheDiskUsage(s.cfg.CacheDir)
+	if err != nil {
+		return err
 	}
 	if total < cacheLimit {
 		return nil
@@ -114,6 +131,32 @@ func (s *Server) loadCache() error {
 	return nil
 }
 
+func cleanTemps(dir string) error {
+	for _, parent := range []string{dir, filepath.Join(dir, "assets")} {
+		entries, err := os.ReadDir(parent)
+		if err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			name := entry.Name()
+			if !strings.Contains(name, ".tmp") && !strings.HasPrefix(name, ".cache-") {
+				continue
+			}
+			info, err := entry.Info()
+			if err != nil {
+				return err
+			}
+			if !info.Mode().IsRegular() {
+				return fmt.Errorf("invalid temporary file")
+			}
+			if err := os.Remove(filepath.Join(parent, name)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func collectAssetRefs(value any, referenced map[string]bool) {
 	switch v := value.(type) {
 	case map[string]any:
@@ -132,12 +175,115 @@ func collectAssetRefs(value any, referenced map[string]bool) {
 	}
 }
 
+func readCacheFile(dir string) (cacheData, bool, error) {
+	var result cacheData
+	path := filepath.Join(dir, "cache.json")
+	before, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return result, false, nil
+	}
+	if err != nil {
+		return result, false, err
+	}
+	if !before.Mode().IsRegular() || before.Size() >= cacheLimit {
+		return result, false, fmt.Errorf("invalid cache file")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return result, false, err
+	}
+	defer f.Close()
+	after, err := f.Stat()
+	if err != nil || !after.Mode().IsRegular() || !os.SameFile(before, after) {
+		return result, false, fmt.Errorf("invalid cache file")
+	}
+	data, err := io.ReadAll(io.LimitReader(f, cacheLimit))
+	if err != nil || len(data) >= cacheLimit {
+		return result, false, fmt.Errorf("invalid cache data")
+	}
+	if err := json.Unmarshal(data, &result); err != nil {
+		return result, false, err
+	}
+	return result, true, nil
+}
+
+func homeVersion(c cacheData) []byte {
+	data, err := json.Marshal(struct {
+		HomeEN   json.RawMessage   `json:"home_en"`
+		HomePT   json.RawMessage   `json:"home_pt"`
+		AssetMap map[string]string `json:"asset_map,omitempty"`
+	}{c.HomeEN, c.HomePT, c.AssetMap})
+	if err != nil {
+		return nil
+	}
+	return data
+}
+
+func mergeBoards(preferred, extra map[string]protocol.Leaderboard) map[string]protocol.Leaderboard {
+	result := make(map[string]protocol.Leaderboard, len(preferred)+len(extra))
+	for game, board := range preferred {
+		result[game] = board
+	}
+	for game, board := range extra {
+		if _, ok := result[game]; !ok {
+			result[game] = board
+		}
+	}
+	return result
+}
+
 func atomicWrite(path string, data []byte) error {
+	cacheFilesMu.Lock()
+	defer cacheFilesMu.Unlock()
 	dir := filepath.Dir(path)
 	if filepath.Base(dir) == "assets" {
 		dir = filepath.Dir(dir)
 	}
-	f, err := os.CreateTemp(dir, ".cache-*")
+	unlock, err := acquireCacheLock(dir)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return atomicWriteLocked(path, data)
+}
+
+func cacheDiskUsage(dir string) (int64, error) {
+	var size int64
+	for _, parent := range []string{dir, filepath.Join(dir, "assets")} {
+		entries, err := os.ReadDir(parent)
+		if err != nil {
+			return 0, err
+		}
+		for _, entry := range entries {
+			if entry.IsDir() && parent == dir {
+				continue
+			}
+			info, err := entry.Info()
+			if err != nil {
+				return 0, err
+			}
+			if !info.Mode().IsRegular() {
+				return 0, fmt.Errorf("invalid cache entry")
+			}
+			size += info.Size()
+		}
+	}
+	return size, nil
+}
+
+func atomicWriteLocked(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if filepath.Base(dir) == "assets" {
+		dir = filepath.Dir(dir)
+	}
+	used, err := cacheDiskUsage(dir)
+	if err != nil {
+		return err
+	}
+	if used+int64(len(data)) >= cacheLimit {
+		return fmt.Errorf("cache budget exhausted")
+	}
+	f, err := os.CreateTemp(dir, ".cache.tmp-*")
 	if err != nil {
 		return err
 	}
@@ -212,15 +358,15 @@ func (s *Server) fetch(path string, limit int64) ([]byte, error) {
 	return data, nil
 }
 
-func (s *Server) rewriteImages(value any, found map[string]string, assets map[string][]byte) any {
+func (s *Server) rewriteImages(value any, found map[string]string, assets map[string][]byte, prior map[string]string, missing *bool) any {
 	switch v := value.(type) {
 	case map[string]any:
 		for key, item := range v {
-			v[key] = s.rewriteImages(item, found, assets)
+			v[key] = s.rewriteImages(item, found, assets, prior, missing)
 		}
 	case []any:
 		for i, item := range v {
-			v[i] = s.rewriteImages(item, found, assets)
+			v[i] = s.rewriteImages(item, found, assets, prior, missing)
 		}
 	case string:
 		const prefix = "/magazine-asset/"
@@ -230,14 +376,20 @@ func (s *Server) rewriteImages(value any, found map[string]string, assets map[st
 		if result, ok := found[v]; ok {
 			return result
 		}
-		found[v] = ""
+		found[v] = prior[v]
 		raw, err := s.fetch(v, 10*1024*1024)
 		if err != nil {
-			return ""
+			if found[v] == "" {
+				*missing = true
+			}
+			return found[v]
 		}
 		jpg, err := thumbnail(raw)
 		if err != nil {
-			return ""
+			if found[v] == "" {
+				*missing = true
+			}
+			return found[v]
 		}
 		sum := sha256.Sum256(jpg)
 		name := hex.EncodeToString(sum[:]) + ".jpg"

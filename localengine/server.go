@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"sync"
 	"syscall"
+	"time"
 
 	web "cardmaster-local"
 	"cardmaster-local/server/hub"
@@ -41,7 +42,11 @@ type Server struct {
 	cacheMu    sync.RWMutex
 	cache      cacheData
 	refresh    sync.Mutex
-	topRefresh sync.Mutex
+	homeMu     sync.Mutex
+	homeFlight chan struct{}
+	homeLast   time.Time
+	topMu      sync.Mutex
+	topFlights map[string]*topCall
 }
 
 func Start(cfg Config) (*Server, error) {
@@ -101,7 +106,10 @@ func Start(cfg Config) (*Server, error) {
 	mux.Handle("/", http.FileServer(http.FS(web.WebFS)))
 	s.http = &http.Server{Handler: mux}
 	go func() { _ = s.http.Serve(listener) }()
-	s.launch(s.refreshHome)
+	s.startHomeRefresh(false)
+	for _, game := range []string{"king", "sueca", "bridge"} {
+		s.startTopRefresh(game)
+	}
 	return s, nil
 }
 
@@ -117,7 +125,7 @@ func (s *Server) Close(ctx context.Context) error {
 	s.mu.Unlock()
 	err := s.http.Shutdown(ctx)
 	for _, code := range s.hub.Codes() {
-		_ = s.hub.Delete(code)
+		s.retireRoom(code)
 	}
 	done := make(chan struct{})
 	go func() {
@@ -134,11 +142,11 @@ func (s *Server) Close(ctx context.Context) error {
 	return err
 }
 
-func (s *Server) launch(fn func()) {
+func (s *Server) launch(fn func()) bool {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		return
+		return false
 	}
 	s.bg.Add(1)
 	s.mu.Unlock()
@@ -146,6 +154,7 @@ func (s *Server) launch(fn func()) {
 		defer s.bg.Done()
 		fn()
 	}()
+	return true
 }
 
 func (s *Server) status(w http.ResponseWriter, r *http.Request) {
@@ -161,6 +170,27 @@ func (s *Server) home(w http.ResponseWriter, r *http.Request) {
 	lang := r.URL.Query().Get("lang")
 	s.cacheMu.RLock()
 	raw := s.cache.HomeEN
+	if lang == "pt" {
+		raw = s.cache.HomePT
+	}
+	empty := len(raw) == 0 || string(raw) == "null" || string(raw) == "{}"
+	cachedAt := s.cache.CachedAt
+	s.cacheMu.RUnlock()
+	if empty {
+		if done := s.startHomeRefresh(true); done != nil {
+			timer := time.NewTimer(1500 * time.Millisecond)
+			select {
+			case <-done:
+			case <-timer.C:
+			case <-r.Context().Done():
+			}
+			timer.Stop()
+		}
+	} else if when, err := time.Parse(time.RFC3339, cachedAt); err != nil || time.Since(when) > 30*time.Second {
+		s.startHomeRefresh(false)
+	}
+	s.cacheMu.RLock()
+	raw = s.cache.HomeEN
 	if lang == "pt" {
 		raw = s.cache.HomePT
 	}

@@ -1,9 +1,15 @@
 package localengine
 
 import (
+	"bytes"
 	"context"
 	"crypto/x509"
 	"encoding/json"
+	"fmt"
+	"image"
+	"image/color"
+	"image/jpeg"
+	"image/png"
 	"io"
 	"log"
 	"net/http"
@@ -11,6 +17,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -175,5 +183,655 @@ func TestUpstreamBoardTLSValidation(t *testing.T) {
 	board, err := upstreamBoard(ctx, address, "king", roots)
 	if err != nil || len(board.Rows) != 1 || board.Rows[0].Key != "tls" {
 		t.Fatalf("trusted board: %+v, %v", board, err)
+	}
+}
+
+func TestFailedThumbnailRefreshKeepsPriorImage(t *testing.T) {
+	var offline atomic.Bool
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/home" {
+			title := "first"
+			if offline.Load() {
+				title = "second"
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"clippings": []map[string]string{{
+				"title": title, "image": "/magazine-asset/" + strings.Repeat("a", 64) + ".png",
+			}}})
+			return
+		}
+		if offline.Load() {
+			http.Error(w, "offline", http.StatusInternalServerError)
+			return
+		}
+		img := image.NewRGBA(image.Rect(0, 0, 40, 40))
+		img.Set(2, 2, color.RGBA{R: 255, A: 255})
+		_ = png.Encode(w, img)
+	}))
+	defer upstream.Close()
+	dir := t.TempDir()
+	s := startTestServer(t, Config{CacheDir: dir, UpstreamOrigin: upstream.URL})
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		s.cacheMu.RLock()
+		ready := s.cache.CachedAt != ""
+		s.cacheMu.RUnlock()
+		if ready {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("initial refresh did not complete")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	readHome := func() (string, string) {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(dir, "cache.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var saved struct {
+			Home struct {
+				Clippings []struct {
+					Title string `json:"title"`
+					Image string `json:"image"`
+				} `json:"clippings"`
+			} `json:"home_en"`
+		}
+		if err := json.Unmarshal(raw, &saved); err != nil || len(saved.Home.Clippings) != 1 {
+			t.Fatalf("cached home: %v", err)
+		}
+		return saved.Home.Clippings[0].Title, saved.Home.Clippings[0].Image
+	}
+	_, old := readHome()
+	if old == "" {
+		t.Fatal("initial image missing")
+	}
+	offline.Store(true)
+	s.refreshHome()
+	title, current := readHome()
+	if title != "second" || current != old {
+		t.Fatalf("refresh lost prior image: title=%q old=%q new=%q", title, old, current)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "assets", filepath.Base(current))); err != nil {
+		t.Fatalf("prior image not present: %v", err)
+	}
+}
+
+func TestBootBoardsAndConcurrentFreshReplies(t *testing.T) {
+	var fresh atomic.Bool
+	var mu sync.Mutex
+	seen := map[string]int{}
+	arrived := make(chan string, 8)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := ws.Upgrade(w, r)
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		_, raw, err := c.ReadMessage()
+		if err != nil {
+			return
+		}
+		msg, err := protocol.Decode(raw)
+		if err != nil {
+			return
+		}
+		req, ok := msg.(*protocol.ReqLeaderboard)
+		if !ok {
+			return
+		}
+		key := "boot-" + req.Game
+		if fresh.Load() {
+			mu.Lock()
+			seen[req.Game]++
+			mu.Unlock()
+			arrived <- req.Game
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			}
+			key = "fresh-" + req.Game
+		}
+		data, _ := protocol.Encode(protocol.Leaderboard{Game: req.Game, Rows: []protocol.LeaderboardEntry{{Rank: 1, Key: key}}})
+		_ = c.WriteText(data)
+	}))
+	defer upstream.Close()
+	defer releaseOnce.Do(func() { close(release) })
+	s := startTestServer(t, Config{UpstreamWS: "ws" + strings.TrimPrefix(upstream.URL, "http")})
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		s.cacheMu.RLock()
+		ready := true
+		for _, game := range []string{"king", "sueca", "bridge"} {
+			board := s.cache.Top10[game]
+			if len(board.Rows) != 1 || board.Rows[0].Key != "boot-"+game {
+				ready = false
+			}
+		}
+		s.cacheMu.RUnlock()
+		if ready {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("boot did not populate all three boards")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	fresh.Store(true)
+	clients := []*ws.Client{dialTest(t, s), dialTest(t, s), dialTest(t, s)}
+	games := []string{"king", "king", "sueca"}
+	type answer struct {
+		index int
+		data  []byte
+		err   error
+	}
+	answers := make(chan answer, len(clients))
+	for i, c := range clients {
+		sendTest(t, c, `{"v":0,"t":"req_leaderboard","game":"`+games[i]+`"}`)
+		go func(i int, c *ws.Client) {
+			_, data, err := c.ReadMessage()
+			answers <- answer{i, data, err}
+		}(i, c)
+	}
+	gamesArrived := map[string]bool{}
+	for len(gamesArrived) < 2 {
+		select {
+		case game := <-arrived:
+			gamesArrived[game] = true
+		case got := <-answers:
+			t.Fatalf("reply arrived before upstream refresh: %s (%v)", got.data, got.err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("independent game refreshes did not start")
+		}
+	}
+	select {
+	case got := <-answers:
+		t.Fatalf("reply arrived before refresh completed: %s (%v)", got.data, got.err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	releaseOnce.Do(func() { close(release) })
+	for range clients {
+		select {
+		case got := <-answers:
+			var board protocol.Leaderboard
+			if got.err != nil || json.Unmarshal(got.data, &board) != nil || len(board.Rows) != 1 || board.Rows[0].Key != "fresh-"+games[got.index] {
+				t.Fatalf("fresh board for %s: %s (%v)", games[got.index], got.data, got.err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("fresh board not returned")
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if seen["king"] != 1 || seen["sueca"] != 1 {
+		t.Fatalf("in-flight requests not shared by game: %v", seen)
+	}
+}
+
+func TestFirstHomeWaitsForOnlineRefreshAndFallsBackOffline(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(100 * time.Millisecond)
+		_ = json.NewEncoder(w).Encode(map[string]any{"manuals": []map[string]string{{"title": "Fresh news"}}})
+	}))
+	defer upstream.Close()
+	s := startTestServer(t, Config{UpstreamOrigin: upstream.URL})
+	resp, err := http.Get(urlFor(s, "/api/home?lang=en"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil || !strings.Contains(string(body), "Fresh news") {
+		t.Fatalf("first home missed online data: %s (%v)", body, err)
+	}
+	offline := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "offline", http.StatusServiceUnavailable)
+	}))
+	defer offline.Close()
+	fallback := startTestServer(t, Config{UpstreamOrigin: offline.URL})
+	start := time.Now()
+	resp, err = http.Get(urlFor(fallback, "/api/home?lang=en"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil || time.Since(start) > time.Second || !strings.Contains(string(body), `"local_mode":true`) {
+		t.Fatalf("offline home: %s (%v, %v)", body, err, time.Since(start))
+	}
+	hanging := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	defer hanging.Close()
+	waiting := startTestServer(t, Config{UpstreamOrigin: hanging.URL})
+	start = time.Now()
+	resp, err = http.Get(urlFor(waiting, "/api/home?lang=en"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil || time.Since(start) > 2500*time.Millisecond || !strings.Contains(string(body), `"local_mode":true`) {
+		t.Fatalf("timed-out home: %s (%v, %v)", body, err, time.Since(start))
+	}
+}
+
+func TestFailedThumbnailRefreshPreservesLegacyCache(t *testing.T) {
+	dir := t.TempDir()
+	assets := filepath.Join(dir, "assets")
+	if err := os.Mkdir(assets, 0700); err != nil {
+		t.Fatal(err)
+	}
+	name := strings.Repeat("b", 64) + ".jpg"
+	if err := os.WriteFile(filepath.Join(assets, name), []byte("existing image"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	old := `{"home_en":{"clippings":[{"title":"Old","image":"/magazine-asset/` + name + `"}]},"home_pt":{},"top10":{},"cached_at":"2026-12-01T00:00:00Z"}`
+	if err := os.WriteFile(filepath.Join(dir, "cache.json"), []byte(old), 0600); err != nil {
+		t.Fatal(err)
+	}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/home" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"clippings": []map[string]string{{"title": "New", "image": "/magazine-asset/" + strings.Repeat("a", 64) + ".png"}}})
+			return
+		}
+		http.Error(w, "offline", http.StatusServiceUnavailable)
+	}))
+	defer upstream.Close()
+	s := startTestServer(t, Config{CacheDir: dir, UpstreamOrigin: upstream.URL})
+	s.refreshHome()
+	raw, err := os.ReadFile(filepath.Join(dir, "cache.json"))
+	if err != nil || !strings.Contains(string(raw), name) {
+		t.Fatalf("legacy reference lost: %s (%v)", raw, err)
+	}
+	if _, err := os.Stat(filepath.Join(assets, name)); err != nil {
+		t.Fatalf("legacy asset lost: %v", err)
+	}
+}
+
+func TestUncommittableRefreshKeepsOldAssets(t *testing.T) {
+	dir := t.TempDir()
+	assets := filepath.Join(dir, "assets")
+	if err := os.Mkdir(assets, 0700); err != nil {
+		t.Fatal(err)
+	}
+	name := strings.Repeat("c", 64) + ".jpg"
+	if err := os.WriteFile(filepath.Join(assets, name), []byte("existing image"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	old := `{"home_en":{"padding":"` + strings.Repeat("x", 1700000) + `","image":"/magazine-asset/` + name + `"},"home_pt":{},"top10":{},"cached_at":"2026-12-01T00:00:00Z"}`
+	if err := os.WriteFile(filepath.Join(dir, "cache.json"), []byte(old), 0600); err != nil {
+		t.Fatal(err)
+	}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"padding": strings.Repeat("y", 800000)})
+	}))
+	defer upstream.Close()
+	s := startTestServer(t, Config{CacheDir: dir, UpstreamOrigin: upstream.URL})
+	s.refreshHome()
+	raw, err := os.ReadFile(filepath.Join(dir, "cache.json"))
+	if err != nil || string(raw) != old {
+		t.Fatal("uncommittable refresh changed cached data")
+	}
+	if _, err := os.Stat(filepath.Join(assets, name)); err != nil {
+		t.Fatalf("old thumbnail removed before commit: %v", err)
+	}
+}
+
+func TestBoardTimeoutFallsBackToCachedRows(t *testing.T) {
+	arrived := make(chan string, 3)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := ws.Upgrade(w, r)
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		_, raw, err := c.ReadMessage()
+		if err != nil {
+			return
+		}
+		msg, err := protocol.Decode(raw)
+		if err != nil {
+			return
+		}
+		if req, ok := msg.(*protocol.ReqLeaderboard); ok {
+			arrived <- req.Game
+		}
+		_, _, _ = c.ReadMessage()
+	}))
+	defer upstream.Close()
+	dir := t.TempDir()
+	seed := `{"home_en":{},"home_pt":{},"top10":{"king":{"game":"king","rows":[{"rank":1,"key":"cached","rating":1300}]}}}`
+	if err := os.WriteFile(filepath.Join(dir, "cache.json"), []byte(seed), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s := startTestServer(t, Config{CacheDir: dir, UpstreamWS: "ws" + strings.TrimPrefix(upstream.URL, "http")})
+	for {
+		select {
+		case game := <-arrived:
+			if game == "king" {
+				goto ready
+			}
+		case <-time.After(time.Second):
+			t.Fatal("boot board request did not start")
+		}
+	}
+ready:
+	c := dialTest(t, s)
+	start := time.Now()
+	sendTest(t, c, `{"v":0,"t":"req_leaderboard","game":"king"}`)
+	msg := readUntil(t, c, "leaderboard")
+	rows, ok := msg["rows"].([]any)
+	if !ok || len(rows) != 1 || rows[0].(map[string]any)["key"] != "cached" || time.Since(start) > 4*time.Second {
+		t.Fatalf("timeout fallback: %v (%v)", msg, time.Since(start))
+	}
+}
+
+func TestStaleHomeReturnsCacheAndRefreshesInBackground(t *testing.T) {
+	release := make(chan struct{})
+	var once sync.Once
+	var revision atomic.Int32
+	revision.Store(1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-release
+		_ = json.NewEncoder(w).Encode(map[string]any{"manuals": []map[string]string{{"title": fmt.Sprintf("version-%d", revision.Load())}}})
+	}))
+	defer upstream.Close()
+	defer once.Do(func() { close(release) })
+	dir := t.TempDir()
+	seed := `{"home_en":{"manuals":[{"title":"stored"}]},"home_pt":{},"top10":{},"cached_at":"2020-01-01T00:00:00Z"}`
+	if err := os.WriteFile(filepath.Join(dir, "cache.json"), []byte(seed), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s := startTestServer(t, Config{CacheDir: dir, UpstreamOrigin: upstream.URL})
+	start := time.Now()
+	resp, err := http.Get(urlFor(s, "/api/home?lang=en"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil || !strings.Contains(string(body), "stored") || time.Since(start) > 500*time.Millisecond {
+		t.Fatalf("stale home did not return immediately: %s (%v)", body, err)
+	}
+	once.Do(func() { close(release) })
+	waitVersion := func(want string) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			s.cacheMu.RLock()
+			raw := string(s.cache.HomeEN)
+			s.cacheMu.RUnlock()
+			if strings.Contains(raw, want) {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("background refresh missed %s: %s", want, raw)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	waitVersion("version-1")
+	s.cacheMu.Lock()
+	s.cache.CachedAt = "2020-01-01T00:00:00Z"
+	s.cacheMu.Unlock()
+	s.homeMu.Lock()
+	s.homeLast = time.Now().Add(-31 * time.Second)
+	s.homeMu.Unlock()
+	revision.Store(2)
+	resp, err = http.Get(urlFor(s, "/api/home?lang=en"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil || !strings.Contains(string(body), "version-1") {
+		t.Fatalf("stale data not returned: %s (%v)", body, err)
+	}
+	waitVersion("version-2")
+}
+
+func TestEmptyHomeRetriesAfterBootRefreshFails(t *testing.T) {
+	var online atomic.Bool
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !online.Load() {
+			http.Error(w, "offline", http.StatusServiceUnavailable)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"manuals": []map[string]string{{"title": "recovered"}}})
+	}))
+	defer upstream.Close()
+	s := startTestServer(t, Config{UpstreamOrigin: upstream.URL})
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		s.homeMu.Lock()
+		done := !s.homeLast.IsZero() && s.homeFlight == nil
+		s.homeMu.Unlock()
+		if done {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("boot refresh did not fail")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	online.Store(true)
+	resp, err := http.Get(urlFor(s, "/api/home?lang=en"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil || !strings.Contains(string(body), "recovered") {
+		t.Fatalf("empty home did not retry: %s (%v)", body, err)
+	}
+}
+
+func TestRefreshKeepsLegacyImageWhenNewAssetCannotFit(t *testing.T) {
+	dir := t.TempDir()
+	assets := filepath.Join(dir, "assets")
+	if err := os.Mkdir(assets, 0700); err != nil {
+		t.Fatal(err)
+	}
+	name := strings.Repeat("e", 64) + ".jpg"
+	var oldImage bytes.Buffer
+	if err := jpeg.Encode(&oldImage, image.NewRGBA(image.Rect(0, 0, 2, 2)), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(assets, name), oldImage.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	old := `{"home_en":{"padding":"` + strings.Repeat("x", 2000000) + `","image":"/magazine-asset/` + name + `"},"home_pt":{},"top10":{},"cached_at":"2020-01-01T00:00:00Z"}`
+	if err := os.WriteFile(filepath.Join(dir, "cache.json"), []byte(old), 0600); err != nil {
+		t.Fatal(err)
+	}
+	img := image.NewNRGBA(image.Rect(0, 0, 1000, 1000))
+	seed := uint32(131)
+	for y := 0; y < 1000; y++ {
+		for x := 0; x < 1000; x++ {
+			seed ^= seed << 13
+			seed ^= seed >> 17
+			seed ^= seed << 5
+			img.SetNRGBA(x, y, color.NRGBA{R: uint8(seed), G: uint8(seed >> 8), B: uint8(seed >> 16), A: 255})
+		}
+	}
+	var imageData bytes.Buffer
+	if err := jpeg.Encode(&imageData, img, &jpeg.Options{Quality: 95}); err != nil {
+		t.Fatal(err)
+	}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/home" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"image": "/magazine-asset/" + strings.Repeat("a", 64) + ".png"})
+			return
+		}
+		_, _ = w.Write(imageData.Bytes())
+	}))
+	defer upstream.Close()
+	s := startTestServer(t, Config{CacheDir: dir, UpstreamOrigin: upstream.URL})
+	s.refreshHome()
+	raw, err := os.ReadFile(filepath.Join(dir, "cache.json"))
+	if err != nil || string(raw) != old {
+		t.Fatal("refresh discarded legacy image to make staging space")
+	}
+	if _, err := os.Stat(filepath.Join(assets, name)); err != nil {
+		t.Fatalf("legacy image removed: %v", err)
+	}
+}
+
+func TestStaleInstanceBoardDoesNotRestoreOldHome(t *testing.T) {
+	var online atomic.Bool
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !online.Load() {
+			http.Error(w, "offline", http.StatusServiceUnavailable)
+			return
+		}
+		c, err := ws.Upgrade(w, r)
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		_, raw, err := c.ReadMessage()
+		if err != nil {
+			return
+		}
+		msg, err := protocol.Decode(raw)
+		if err != nil {
+			return
+		}
+		req, ok := msg.(*protocol.ReqLeaderboard)
+		if !ok {
+			return
+		}
+		answer, _ := protocol.Encode(protocol.Leaderboard{Game: req.Game, Rows: []protocol.LeaderboardEntry{{Rank: 1, Key: "fresh"}}})
+		_ = c.WriteText(answer)
+	}))
+	defer upstream.Close()
+	dir := t.TempDir()
+	old := `{"home_en":{"title":"old"},"home_pt":{},"top10":{}}`
+	if err := os.WriteFile(filepath.Join(dir, "cache.json"), []byte(old), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s := startTestServer(t, Config{CacheDir: dir, UpstreamWS: "ws" + strings.TrimPrefix(upstream.URL, "http")})
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		s.topMu.Lock()
+		done := len(s.topFlights) == 0
+		s.topMu.Unlock()
+		if done {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("boot boards did not finish")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	newer := `{"home_en":{"title":"newer"},"home_pt":{},"top10":{}}`
+	if err := atomicWrite(filepath.Join(dir, "cache.json"), []byte(newer)); err != nil {
+		t.Fatal(err)
+	}
+	online.Store(true)
+	c := dialTest(t, s)
+	sendTest(t, c, `{"v":0,"t":"req_leaderboard","game":"king"}`)
+	msg := readUntil(t, c, "leaderboard")
+	rows := msg["rows"].([]any)
+	if len(rows) != 1 || rows[0].(map[string]any)["key"] != "fresh" {
+		t.Fatalf("fresh board missing: %v", msg)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "cache.json"))
+	if err != nil || !strings.Contains(string(data), `"newer"`) {
+		t.Fatalf("stale board write replaced newer home: %s (%v)", data, err)
+	}
+}
+
+func TestStaleInstanceRefreshDoesNotEvictNewerAssets(t *testing.T) {
+	dir := t.TempDir()
+	assets := filepath.Join(dir, "assets")
+	if err := os.Mkdir(assets, 0700); err != nil {
+		t.Fatal(err)
+	}
+	oldName := strings.Repeat("a", 64) + ".jpg"
+	newName := strings.Repeat("b", 64) + ".jpg"
+	source := "/magazine-asset/" + strings.Repeat("c", 64) + ".png"
+	for _, name := range []string{oldName, newName} {
+		if err := os.WriteFile(filepath.Join(assets, name), []byte(name), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	makeCache := func(name string) []byte {
+		data, _ := json.Marshal(map[string]any{
+			"home_en":   map[string]any{"image": "/magazine-asset/" + name},
+			"home_pt":   map[string]any{},
+			"top10":     map[string]any{},
+			"asset_map": map[string]string{source: "/magazine-asset/" + name},
+		})
+		return data
+	}
+	if err := os.WriteFile(filepath.Join(dir, "cache.json"), makeCache(oldName), 0600); err != nil {
+		t.Fatal(err)
+	}
+	release := make(chan struct{})
+	var once sync.Once
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/home" {
+			<-release
+			_ = json.NewEncoder(w).Encode(map[string]any{"image": source})
+			return
+		}
+		http.Error(w, "offline", http.StatusServiceUnavailable)
+	}))
+	defer upstream.Close()
+	defer once.Do(func() { close(release) })
+	s := startTestServer(t, Config{CacheDir: dir, UpstreamOrigin: upstream.URL})
+	if err := atomicWrite(filepath.Join(dir, "cache.json"), makeCache(newName)); err != nil {
+		t.Fatal(err)
+	}
+	once.Do(func() { close(release) })
+	s.refreshHome()
+	data, err := os.ReadFile(filepath.Join(dir, "cache.json"))
+	if err != nil || !strings.Contains(string(data), newName) {
+		t.Fatalf("stale refresh replaced newer cache: %s (%v)", data, err)
+	}
+	if _, err := os.Stat(filepath.Join(assets, newName)); err != nil {
+		t.Fatalf("newer asset was evicted: %v", err)
+	}
+	s.cacheMu.RLock()
+	current := string(s.cache.HomeEN)
+	s.cacheMu.RUnlock()
+	if !strings.Contains(current, newName) {
+		t.Fatalf("instance did not adopt the newer cached home: %s", current)
+	}
+}
+
+func TestHomeRefreshKeepsBoardsFromAnotherInstance(t *testing.T) {
+	dir := t.TempDir()
+	seed := `{"home_en":{"title":"same"},"home_pt":{},"top10":{"king":{"game":"king","rows":[{"rank":1,"key":"old"}]}}}`
+	if err := os.WriteFile(filepath.Join(dir, "cache.json"), []byte(seed), 0600); err != nil {
+		t.Fatal(err)
+	}
+	release := make(chan struct{})
+	var once sync.Once
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-release
+		if r.URL.Query().Get("lang") == "en" {
+			_, _ = io.WriteString(w, `{"title":"same"}`)
+		} else {
+			_, _ = io.WriteString(w, `{}`)
+		}
+	}))
+	defer upstream.Close()
+	defer once.Do(func() { close(release) })
+	s := startTestServer(t, Config{CacheDir: dir, UpstreamOrigin: upstream.URL})
+	newer := `{"home_en":{"title":"same"},"home_pt":{},"top10":{"king":{"game":"king","rows":[{"rank":1,"key":"new"}]},"sueca":{"game":"sueca","rows":[{"rank":1,"key":"other"}]}}}`
+	if err := atomicWrite(filepath.Join(dir, "cache.json"), []byte(newer)); err != nil {
+		t.Fatal(err)
+	}
+	once.Do(func() { close(release) })
+	s.refreshHome()
+	data, err := os.ReadFile(filepath.Join(dir, "cache.json"))
+	if err != nil || !strings.Contains(string(data), `"new"`) || !strings.Contains(string(data), `"other"`) {
+		t.Fatalf("home refresh reverted newer boards: %s (%v)", data, err)
 	}
 }
