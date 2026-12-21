@@ -193,6 +193,15 @@ class PolicyTests(unittest.TestCase):
                 self.check(False)
                 path.unlink()
 
+    def test_workflow_yaml_markers_are_rejected(self):
+        for suffix in (".yml", ".yaml"):
+            with self.subTest(suffix=suffix):
+                path = self.root / ".github" / "workflows" / ("test" + suffix)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("run: echo " + MARKER)
+                self.check(False)
+                path.unlink()
+
     def test_apple_build_outputs_skipped_but_sibling_sources_scanned(self):
         for directory in ("mobile/apple/build", "mobile/apple/.build",
                           "mobile/apple/DerivedData", "mobile/apple/Lib.xcframework",

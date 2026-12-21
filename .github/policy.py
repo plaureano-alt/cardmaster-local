@@ -12,7 +12,7 @@ BLOCKED_PREFIXES = ("on" + "line-", "ac" + "counts", "account" + "-panel",
                     "storage" + "-status", "local" + "-fixture")
 MARKER_EXTENSIONS = {".go", ".mjs", ".html", ".css", ".json", ".svg",
                      ".kt", ".kts", ".xml", ".properties", ".swift",
-                     ".plist", ".entitlements", ".pbxproj"}
+                     ".plist", ".entitlements", ".pbxproj", ".yml", ".yaml"}
 ROOT_DIRECTORIES = {".git", ".github", "client", "cmd", "desktop", "localengine",
                     "locales", "mobile", "server"}
 
