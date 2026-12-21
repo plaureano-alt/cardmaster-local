@@ -61,7 +61,7 @@ func TestCacheUnder2MBCapsAndDownscalesImages(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(dir, "assets"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	stale := filepath.Join(dir, "assets", "stale.jpg")
+	stale := filepath.Join(dir, "assets", strings.Repeat("f", 64)+".jpg")
 	if err := os.WriteFile(stale, []byte("stale"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -257,7 +257,7 @@ func TestStartEvictsOverBudgetUnreferencedAssets(t *testing.T) {
 	if err := os.Mkdir(assets, 0700); err != nil {
 		t.Fatal(err)
 	}
-	stale := filepath.Join(assets, "old.jpg")
+	stale := filepath.Join(assets, strings.Repeat("a", 64)+".jpg")
 	f, err := os.Create(stale)
 	if err != nil {
 		t.Fatal(err)
@@ -523,5 +523,34 @@ func TestStartupPreservesUnrelatedTemps(t *testing.T) {
 		if err != nil || string(data) != "preserve" {
 			t.Errorf("unrelated file changed: %s (%v)", path, err)
 		}
+	}
+}
+
+func TestStartupPreservesOverBudgetUnrelatedImage(t *testing.T) {
+	dir := t.TempDir()
+	assets := filepath.Join(dir, "assets")
+	if err := os.Mkdir(assets, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(assets, "custom.png")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(2 * 1024 * 1024); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Start(Config{Addr: "127.0.0.1:0", CacheDir: dir, UpstreamOrigin: "http://127.0.0.1:1", UpstreamWS: "ws://127.0.0.1:1"})
+	if err == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = s.Close(ctx)
+		t.Fatal("accepted an over-budget unrelated image")
+	}
+	if info, err := os.Stat(path); err != nil || info.Size() != 2*1024*1024 {
+		t.Fatalf("unrelated image changed: %v", err)
 	}
 }

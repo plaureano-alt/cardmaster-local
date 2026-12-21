@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"cardmaster-local/server/hub"
@@ -20,6 +21,7 @@ type connection struct {
 	seat     *hub.Seat
 	watching *live.Session
 	taken    bool
+	boards   [3]atomic.Bool
 }
 
 func (s *Server) serveWS(w http.ResponseWriter, r *http.Request) {
@@ -76,7 +78,32 @@ func (s *Server) serveWS(w http.ResponseWriter, r *http.Request) {
 		}
 		if request, ok := msg.(*protocol.ReqLeaderboard); ok {
 			game := request.Game
-			s.launch(func() { s.replyLeaderboard(c, game, done) })
+			if game == "" {
+				game = "king"
+			}
+			index := -1
+			switch game {
+			case "king":
+				index = 0
+			case "sueca":
+				index = 1
+			case "bridge":
+				index = 2
+			}
+			if index < 0 {
+				fail(c, protocol.ErrCodeUnknownType)
+				continue
+			}
+			slot := &state.boards[index]
+			if !slot.CompareAndSwap(false, true) {
+				continue
+			}
+			if !s.launch(func() {
+				defer slot.Store(false)
+				s.replyLeaderboard(c, game, done)
+			}) {
+				slot.Store(false)
+			}
 			continue
 		}
 		if state.room != nil && state.seat != nil {

@@ -16,6 +16,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -969,5 +970,157 @@ func TestHomeRefreshKeepsBoardsFromAnotherInstance(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join(dir, "cache.json"))
 	if err != nil || !strings.Contains(string(data), `"new"`) || !strings.Contains(string(data), `"other"`) {
 		t.Fatalf("home refresh reverted newer boards: %s (%v)", data, err)
+	}
+}
+
+func TestFailedRefreshPreservesUnrelatedImages(t *testing.T) {
+	dir := t.TempDir()
+	assets := filepath.Join(dir, "assets")
+	if err := os.Mkdir(assets, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"custom.png", "readme.jpg"} {
+		if err := os.WriteFile(filepath.Join(assets, name), []byte("preserve"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	orphan := filepath.Join(assets, strings.Repeat("a", 64)+".jpg")
+	if err := os.WriteFile(orphan, []byte("orphan"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	old := `{"home_en":{"padding":"` + strings.Repeat("x", 1800000) + `"},"home_pt":{},"top10":{}}`
+	if err := os.WriteFile(filepath.Join(dir, "cache.json"), []byte(old), 0600); err != nil {
+		t.Fatal(err)
+	}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"padding": strings.Repeat("y", 800000)})
+	}))
+	defer upstream.Close()
+	s := startTestServer(t, Config{CacheDir: dir, UpstreamOrigin: upstream.URL})
+	s.refreshHome()
+	if _, err := os.Stat(orphan); !os.IsNotExist(err) {
+		t.Fatalf("owned orphan was not pruned: %v", err)
+	}
+	for _, name := range []string{"custom.png", "readme.jpg"} {
+		data, err := os.ReadFile(filepath.Join(assets, name))
+		if err != nil || string(data) != "preserve" {
+			t.Errorf("unrelated image changed: %s (%v)", name, err)
+		}
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "cache.json"))
+	if err != nil || string(data) != old {
+		t.Fatalf("uncommittable refresh changed cache: %v", err)
+	}
+}
+
+func TestLeaderboardSpamKeepsWorkersBounded(t *testing.T) {
+	arrived := make(chan string, 3)
+	release := make(chan struct{})
+	var once sync.Once
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := ws.Upgrade(w, r)
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		_, raw, err := c.ReadMessage()
+		if err != nil {
+			return
+		}
+		msg, err := protocol.Decode(raw)
+		if err != nil {
+			return
+		}
+		req, ok := msg.(*protocol.ReqLeaderboard)
+		if !ok {
+			return
+		}
+		select {
+		case arrived <- req.Game:
+		default:
+		}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
+		answer, _ := protocol.Encode(protocol.Leaderboard{Game: req.Game, Rows: []protocol.LeaderboardEntry{{Rank: 1, Key: "fresh"}}})
+		_ = c.WriteText(answer)
+	}))
+	defer upstream.Close()
+	defer once.Do(func() { close(release) })
+	s := startTestServer(t, Config{UpstreamWS: "ws" + strings.TrimPrefix(upstream.URL, "http")})
+	games := map[string]bool{}
+	for len(games) < 3 {
+		select {
+		case game := <-arrived:
+			games[game] = true
+		case <-time.After(2 * time.Second):
+			t.Fatal("boot leaderboard requests did not start")
+		}
+	}
+	c := dialTest(t, s)
+	baseline := runtime.NumGoroutine()
+	for i := 0; i < 20; i++ {
+		sendTest(t, c, `{"v":0,"t":"req_leaderboard","game":"king"}`)
+	}
+	sendTest(t, c, `{"v":0,"t":"req_leaderboard","game":"sueca"}`)
+	sendTest(t, c, `{"v":0,"t":"room_list"}`)
+	readUntil(t, c, "rooms")
+	if growth := runtime.NumGoroutine() - baseline; growth > 8 {
+		t.Fatalf("unbounded leaderboard workers: goroutine growth %d", growth)
+	}
+	once.Do(func() { close(release) })
+	waited := make(chan struct{})
+	go func() {
+		s.bg.Wait()
+		close(waited)
+	}()
+	select {
+	case <-waited:
+	case <-time.After(3 * time.Second):
+		t.Fatal("leaderboard workers did not finish")
+	}
+	sendTest(t, c, `{"v":0,"t":"room_list"}`)
+	result := make(chan map[string]int, 1)
+	readErr := make(chan error, 1)
+	go func() {
+		counts := map[string]int{}
+		for {
+			_, data, err := c.ReadMessage()
+			if err != nil {
+				readErr <- err
+				return
+			}
+			var msg struct {
+				Type string `json:"t"`
+				Game string `json:"game"`
+			}
+			if err := json.Unmarshal(data, &msg); err != nil {
+				readErr <- err
+				return
+			}
+			if msg.Type == "leaderboard" {
+				counts[msg.Game]++
+			}
+			if msg.Type == "rooms" {
+				result <- counts
+				return
+			}
+		}
+	}()
+	select {
+	case counts := <-result:
+		if counts["king"] != 1 || counts["sueca"] != 1 {
+			t.Fatalf("leaderboard replies not bounded per game: %v", counts)
+		}
+	case err := <-readErr:
+		t.Fatal(err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("did not receive final room list")
+	}
+	sendTest(t, c, `{"v":0,"t":"req_leaderboard","game":"king"}`)
+	if board := readUntil(t, c, "leaderboard"); board["game"] != "king" {
+		t.Fatalf("later leaderboard request was not accepted: %v", board)
 	}
 }

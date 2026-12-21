@@ -133,12 +133,7 @@ func (s *Server) loadCache() error {
 }
 
 func isCacheAsset(name string) bool {
-	switch strings.ToLower(filepath.Ext(name)) {
-	case ".jpg", ".jpeg", ".png", ".webp", ".svg":
-		return true
-	default:
-		return false
-	}
+	return validAssetName(name)
 }
 
 func cleanTemps(dir string) error {
