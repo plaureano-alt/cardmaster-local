@@ -160,7 +160,7 @@ func TestStopErrorClearsClosedServerAndAllowsRestart(t *testing.T) {
 	if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fmt.Fprint(conn, "POST /api/local/tv-room HTTP/1.1\r\nHost: localhost\r\nContent-Length: 128\r\nExpect: 100-continue\r\n\r\n"); err != nil {
+	if _, err := fmt.Fprint(conn, "POST /api/local/tv-room HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 128\r\nExpect: 100-continue\r\n\r\n"); err != nil {
 		t.Fatal(err)
 	}
 	line, err := bufio.NewReader(conn).ReadString('\n')
@@ -215,7 +215,7 @@ func TestHealthyWhileRequestRemainsBlocked(t *testing.T) {
 	}
 	defer conn.Close()
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-	if _, err := fmt.Fprint(conn, "POST /api/local/tv-room HTTP/1.1\r\nHost: localhost\r\nContent-Length: 128\r\nExpect: 100-continue\r\n\r\n"); err != nil {
+	if _, err := fmt.Fprint(conn, "POST /api/local/tv-room HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 128\r\nExpect: 100-continue\r\n\r\n"); err != nil {
 		t.Fatal(err)
 	}
 	line, err := bufio.NewReader(conn).ReadString('\n')
@@ -308,7 +308,7 @@ func TestHealthyRejectsUnexpectedListenerReplacement(t *testing.T) {
 				t.Fatal(err)
 			}
 			impostor := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path != "/api/local/status" {
+				if r.URL.Path != "/api/local/health" {
 					http.NotFound(w, r)
 					return
 				}
@@ -324,7 +324,7 @@ func TestHealthyRejectsUnexpectedListenerReplacement(t *testing.T) {
 				if tt.wrongID {
 					responseID = "other"
 				}
-				_, _ = fmt.Fprintf(w, `{"local_mode":%t,"port":%d,"instance_id":%q}`, tt.localMode, responsePort, responseID)
+				_, _ = fmt.Fprintf(w, `{"ok":true,"local_mode":%t,"port":%d,"instance_id":%q}`, tt.localMode, responsePort, responseID)
 			})}
 			go func() { _ = impostor.Serve(listener) }()
 			defer impostor.Close()
@@ -332,6 +332,83 @@ func TestHealthyRejectsUnexpectedListenerReplacement(t *testing.T) {
 				t.Fatal("replacement listener reported healthy")
 			}
 		})
+	}
+}
+
+func TestHealthStatusTimeoutIsUnknownAndRefusalIsDead(t *testing.T) {
+	original := startLocal
+	startLocal = func(cfg localengine.Config) (*localengine.Server, error) {
+		cfg.UpstreamOrigin = "http://127.0.0.1:1"
+		cfg.UpstreamWS = "ws://127.0.0.1:1/ws"
+		return localengine.Start(cfg)
+	}
+	t.Cleanup(func() { _ = Stop(); startLocal = original })
+	if got := HealthStatus(); got != "dead" {
+		t.Fatalf("missing server = %q", got)
+	}
+	port, err := Start(t.TempDir(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := HealthStatus(); got != "healthy" {
+		t.Fatalf("live server = %q", got)
+	}
+	if err := server.CloseListenerForTest(); err != nil {
+		t.Fatal(err)
+	}
+	if got := HealthStatus(); got != "dead" {
+		t.Fatalf("closed listener = %q", got)
+	}
+	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	entered := make(chan string, 1)
+	stall := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		entered <- r.URL.Path
+		<-r.Context().Done()
+	})}
+	go func() { _ = stall.Serve(ln) }()
+	defer stall.Close()
+	if got := HealthStatus(); got != "unknown" {
+		t.Fatalf("timed out live server = %q", got)
+	}
+	if path := <-entered; path != "/api/local/health" {
+		t.Fatalf("probe path = %q", path)
+	}
+	if server.Closed() || Port() != port {
+		t.Fatal("timeout disposed active server")
+	}
+}
+
+func TestHealthStatusNonOKIsDeadEvenIfBodyStalls(t *testing.T) {
+	original := startLocal
+	startLocal = func(cfg localengine.Config) (*localengine.Server, error) {
+		cfg.UpstreamOrigin = "http://127.0.0.1:1"
+		cfg.UpstreamWS = "ws://127.0.0.1:1/ws"
+		return localengine.Start(cfg)
+	}
+	t.Cleanup(func() { _ = Stop(); startLocal = original })
+	port, err := Start(t.TempDir(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := server.CloseListenerForTest(); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stall := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	})}
+	go func() { _ = stall.Serve(ln) }()
+	defer stall.Close()
+	if got := HealthStatus(); got != "dead" {
+		t.Fatalf("non-OK response = %q", got)
 	}
 }
 

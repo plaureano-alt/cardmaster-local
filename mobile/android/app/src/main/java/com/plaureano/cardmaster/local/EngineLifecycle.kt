@@ -3,9 +3,11 @@ package com.plaureano.cardmaster.local
 internal interface EngineBackend {
     fun start(): Int
     fun port(): Int
-    fun healthy(port: Int): Boolean
+    fun health(port: Int): HealthStatus
     fun stop()
 }
+
+internal enum class HealthStatus { HEALTHY, DEAD, UNKNOWN }
 
 internal enum class EngineStatus { STARTING, RUNNING, STOPPING, STOPPED, START_FAILED, STOP_FAILED }
 
@@ -47,7 +49,7 @@ internal class EngineLifecycle(
             if (!isCurrent(token, true)) return@execute
             try {
                 val existing = engine.port()
-                val port = if (existing > 0 && engine.healthy(existing)) existing else {
+                val port = if (existing > 0 && health(existing) != HealthStatus.DEAD) existing else {
                     if (existing > 0) {
                         try {
                             engine.stop()
@@ -63,7 +65,7 @@ internal class EngineLifecycle(
             } catch (failure: Exception) {
                 onFailure(failure)
                 val port = observedPort()
-                val result = if (port > 0 && isHealthy(port)) EngineSnapshot(EngineStatus.RUNNING, port)
+                val result = if (port > 0 && health(port) != HealthStatus.DEAD) EngineSnapshot(EngineStatus.RUNNING, port)
                     else EngineSnapshot(EngineStatus.START_FAILED, 0, failure)
                 complete(token, true, result)
             }
@@ -111,11 +113,11 @@ internal class EngineLifecycle(
         snapshot().port
     }
 
-    private fun isHealthy(port: Int): Boolean = try {
-        engine.healthy(port)
+    private fun health(port: Int): HealthStatus = try {
+        engine.health(port)
     } catch (failure: Exception) {
         onFailure(failure)
-        false
+        HealthStatus.UNKNOWN
     }
 }
 

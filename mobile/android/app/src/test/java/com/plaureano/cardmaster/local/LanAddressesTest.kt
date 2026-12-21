@@ -1,6 +1,7 @@
 package com.plaureano.cardmaster.local
 
 import java.net.InetAddress
+import java.net.SocketException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -17,6 +18,24 @@ class LanAddressesTest {
         val addresses = listOf("10.0.2.15", "127.0.0.1", "169.254.1.2", "::1",
             "0.0.0.0", "192.168.1.42", "10.0.2.15").map(InetAddress::getByName)
         assertEquals(listOf("10.0.2.15", "192.168.1.42"), LanAddresses.filterIpv4Addresses(addresses))
+    }
+
+    @Test fun hotspotFallbackMergesFiltersAndSurvivesLookupFailures() {
+        val visited = mutableListOf<String>()
+        val merged = LanAddresses.mergeWithFallback(
+            listOf("192.168.1.42", "10.0.2.15"),
+            setOf("10.0.0.4")
+        ) { name ->
+            visited.add(name)
+            when (name) {
+                "ap0" -> listOf("192.168.43.1", "10.0.2.15", "127.0.0.1", "169.254.1.2", "::1", "10.0.0.4").map(InetAddress::getByName)
+                "swlan0" -> throw SocketException("unavailable")
+                "softap0" -> throw SecurityException("denied")
+                else -> emptyList()
+            }
+        }
+        assertEquals("10.0.2.15,192.168.1.42,192.168.43.1", merged)
+        assertEquals(listOf("ap0", "swlan0", "softap0", "wlan0", "wlan1", "bt-pan", "rndis0"), visited)
     }
 
     @Test fun csvParsingAndFormattingDiscardInvalidAndDuplicateAddresses() {

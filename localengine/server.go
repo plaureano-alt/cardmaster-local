@@ -8,8 +8,10 @@ import (
 	"errors"
 	"io"
 	mrand "math/rand"
+	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -31,6 +33,7 @@ type Config struct {
 	UpstreamOrigin  string
 	UpstreamWS      string
 	LANPollInterval time.Duration
+	TVAttachGrace   time.Duration
 	LANAddresses    func() ([]string, error)
 	lanPollTicks    <-chan time.Time
 	lanListen       func(string, string) (net.Listener, error)
@@ -138,6 +141,9 @@ func startWithLANIPs(cfg Config, lanIPsFn func() ([]string, error)) (*Server, er
 	if cfg.LANPollInterval <= 0 {
 		cfg.LANPollInterval = 3 * time.Second
 	}
+	if cfg.TVAttachGrace <= 0 {
+		cfg.TVAttachGrace = 30 * time.Second
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{cfg: cfg, listener: listener, ctx: ctx, cancel: cancel, hub: hub.NewHub(), sessions: map[string]*live.Session{}, tvRooms: map[string]bool{}, sockets: map[*ws.Conn]*connection{}, instanceID: hex.EncodeToString(identity[:])}
 	s.hub.SetListener(s)
@@ -148,6 +154,7 @@ func startWithLANIPs(cfg Config, lanIPsFn func() ([]string, error)) (*Server, er
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/local/status", s.status)
+	mux.HandleFunc("/api/local/health", s.health)
 	mux.HandleFunc("/api/local/tv-room", s.createTVRoom)
 	mux.HandleFunc("/api/local/tv-room/", s.startTVRoom)
 	mux.HandleFunc("/api/home", s.home)
@@ -157,7 +164,7 @@ func startWithLANIPs(cfg Config, lanIPsFn func() ([]string, error)) (*Server, er
 	mux.Handle("/", http.FileServer(http.FS(web.WebFS)))
 	var ready atomic.Bool
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !ready.Load() && r.URL.Path != "/api/local/status" {
+		if !ready.Load() && r.URL.Path != "/api/local/status" && r.URL.Path != "/api/local/health" {
 			http.Error(w, "starting", http.StatusServiceUnavailable)
 			return
 		}
@@ -313,9 +320,44 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{"local_mode": true, "port": s.Port(), "lan_urls": s.LANURLs(), "instance_id": s.InstanceID(), "active_rooms": s.activeRoomCount()})
 }
 
+func (s *Server) health(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "local_mode": true, "port": s.Port(), "instance_id": s.InstanceID()})
+}
+
+func allowTVPost(w http.ResponseWriter, r *http.Request, requireJSON bool) bool {
+	if strings.EqualFold(r.Header.Get("Sec-Fetch-Site"), "cross-site") {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return false
+	}
+	origins := r.Header.Values("Origin")
+	if len(origins) > 0 {
+		origin, err := url.Parse(origins[0])
+		if len(origins) != 1 || err != nil || origin.Scheme != "http" || origin.Host != r.Host ||
+			origin.User != nil || origin.Path != "" || origin.RawQuery != "" || origin.Fragment != "" {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return false
+		}
+	}
+	if requireJSON {
+		mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		if err != nil || mediaType != "application/json" {
+			http.Error(w, "unsupported media type", http.StatusUnsupportedMediaType)
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Server) createTVRoom(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !allowTVPost(w, r, true) {
 		return
 	}
 	var input struct {
@@ -353,6 +395,21 @@ func (s *Server) createTVRoom(w http.ResponseWriter, r *http.Request) {
 	s.sessions[room.Code] = sess
 	s.tvRooms[room.Code] = true
 	s.mu.Unlock()
+	s.launch(func() {
+		timer := time.NewTimer(s.cfg.TVAttachGrace)
+		defer timer.Stop()
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-timer.C:
+		}
+		room.LockLobby()
+		defer room.UnlockLobby()
+		if s.activeSession(room) == sess && sess.Phase() == live.PhaseLobby &&
+			sess.Observers() == 0 && !room.HasReturningOwner() {
+			s.retireRoomLocked(room)
+		}
+	})
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
 	writeJSON(w, map[string]any{"code": room.Code, "game": input.Game})
@@ -361,6 +418,9 @@ func (s *Server) createTVRoom(w http.ResponseWriter, r *http.Request) {
 func (s *Server) startTVRoom(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !allowTVPost(w, r, r.ContentLength != 0) {
 		return
 	}
 	path := strings.TrimPrefix(r.URL.Path, "/api/local/tv-room/")

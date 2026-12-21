@@ -40,6 +40,17 @@ class PolicyTests(unittest.TestCase):
                          "rustup target add", "lipo -create", "cargo tauri build --target"):
             self.assertIn(required, workflow)
 
+    def test_android_release_uses_signed_or_debug_artifacts_and_tests_binding(self):
+        workflow = Path(__file__).with_name("workflows").joinpath("release.yml").read_text()
+        build = Path(__file__).resolve().parents[1].joinpath("mobile/android/app/build.gradle.kts").read_text()
+        for required in ("go test -race ./...", "mobile/androidbind", "app-release.apk",
+                         "app-debug.apk", "refs/tags/", "apksigner", "CM_ANDROID_KEYSTORE_BASE64"):
+            self.assertIn(required, workflow)
+        self.assertNotIn("app-release-unsigned.apk android-artifacts", workflow)
+        for required in ("CM_ANDROID_KEYSTORE_PATH", "CM_ANDROID_KEYSTORE_PASSWORD",
+                         "CM_ANDROID_KEY_ALIAS", "CM_ANDROID_KEY_PASSWORD", "signingConfig"):
+            self.assertIn(required, build)
+
     def test_rejects_unlisted_and_missing_server_entries(self):
         (self.root / "server" / "extra").mkdir()
         self.check(False)

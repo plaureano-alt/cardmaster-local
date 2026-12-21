@@ -304,6 +304,49 @@ func TestTVRoomRetiredWhenOnlyObserverDisconnects(t *testing.T) {
 	}
 }
 
+func TestTVUnattachedRoomRetiresAfterGrace(t *testing.T) {
+	s := startTestServer(t, Config{TVAttachGrace: 50 * time.Millisecond})
+	code := createTVRoom(t, s, "king")
+	if got := s.ActiveRooms(); got != 1 {
+		t.Fatalf("active rooms = %d before grace", got)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for s.ActiveRooms() != 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := s.ActiveRooms(); got != 0 {
+		t.Fatalf("active rooms = %d after grace", got)
+	}
+	if _, err := s.hub.Room(code); err == nil {
+		t.Fatal("unattached room remains in hub")
+	}
+}
+
+func TestTVAttachGraceKeepsOccupiedOrStartedRoom(t *testing.T) {
+	for _, mode := range []string{"observer", "human", "started"} {
+		t.Run(mode, func(t *testing.T) {
+			s := startTestServer(t, Config{TVAttachGrace: 100 * time.Millisecond})
+			code := createTVRoom(t, s, "king")
+			switch mode {
+			case "observer":
+				c := dialTest(t, s)
+				sendTest(t, c, fmt.Sprintf(`{"v":0,"t":"observe","code":%q}`, code))
+				readUntil(t, c, "room")
+			case "human":
+				c := dialTest(t, s)
+				sendTest(t, c, fmt.Sprintf(`{"v":0,"t":"join","code":%q}`, code))
+				readUntil(t, c, "seat_assigned")
+			case "started":
+				startTVRoom(t, s, code, http.StatusOK)
+			}
+			time.Sleep(250 * time.Millisecond)
+			if _, err := s.hub.Room(code); err != nil {
+				t.Fatalf("%s room retired: %v", mode, err)
+			}
+		})
+	}
+}
+
 func TestTVRoomStartsWithoutHumans(t *testing.T) {
 	for _, game := range []string{"king", "sueca", "bridge"} {
 		t.Run(game, func(t *testing.T) {
@@ -399,8 +442,11 @@ func TestTVRoomRequiresLastObserverToLeave(t *testing.T) {
 
 func TestTVRoomRejectsInvalidRequests(t *testing.T) {
 	s := startTestServer(t, Config{})
+	transport := &http.Transport{DisableKeepAlives: true}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport}
 	for _, body := range []string{`{"game":"other"}`, `{`, `{"game":"king"}{}`} {
-		resp, err := http.Post(urlFor(s, "/api/local/tv-room"), "application/json", strings.NewReader(body))
+		resp, err := client.Post(urlFor(s, "/api/local/tv-room"), "application/json", strings.NewReader(body))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -412,7 +458,99 @@ func TestTVRoomRejectsInvalidRequests(t *testing.T) {
 	if s.activeRoomCount() != 0 {
 		t.Fatal("invalid request created a room")
 	}
-	startTVRoom(t, s, "UNKNOWN-00", http.StatusNotFound)
+	resp, err := client.Post(urlFor(s, "/api/local/tv-room/UNKNOWN-00/start"), "application/json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("start status = %d, want %d", resp.StatusCode, http.StatusNotFound)
+	}
+}
+
+func TestTVPostOriginAndContentType(t *testing.T) {
+	s := startTestServer(t, Config{})
+	code := createTVRoom(t, s, "king")
+	for _, path := range []string{"/api/local/tv-room", "/api/local/tv-room/" + code + "/start"} {
+		for _, tc := range []struct {
+			name, origin, site, contentType string
+			want                            int
+		}{
+			{"foreign origin", "http://example.com", "", "application/json", http.StatusForbidden},
+			{"cross site", "", "cross-site", "application/json", http.StatusForbidden},
+			{"plain text", "", "", "text/plain", http.StatusUnsupportedMediaType},
+			{"form", "", "", "application/x-www-form-urlencoded", http.StatusUnsupportedMediaType},
+		} {
+			t.Run(path+"/"+tc.name, func(t *testing.T) {
+				req, err := http.NewRequest(http.MethodPost, urlFor(s, path), strings.NewReader(`{"game":"king"}`))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if tc.origin != "" {
+					req.Header.Set("Origin", tc.origin)
+				}
+				if tc.site != "" {
+					req.Header.Set("Sec-Fetch-Site", tc.site)
+				}
+				req.Header.Set("Content-Type", tc.contentType)
+				resp, err := http.DefaultClient.Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer resp.Body.Close()
+				if resp.StatusCode != tc.want {
+					t.Fatalf("status = %d, want %d", resp.StatusCode, tc.want)
+				}
+			})
+		}
+		req, err := http.NewRequest(http.MethodPost, urlFor(s, path), strings.NewReader(`{"game":"king"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Origin", s.URL())
+		req.Header.Set("Content-Type", "application/json; charset=utf-8")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		want := http.StatusCreated
+		if strings.HasSuffix(path, "/start") {
+			want = http.StatusOK
+		}
+		if resp.StatusCode != want {
+			t.Fatalf("same-origin status = %d, want %d", resp.StatusCode, want)
+		}
+	}
+}
+
+func TestHealthDoesNotDiscoverLAN(t *testing.T) {
+	var calls atomic.Int32
+	s := startTestServer(t, Config{LANAddresses: func() ([]string, error) {
+		calls.Add(1)
+		return nil, nil
+	}})
+	before := calls.Load()
+	resp, err := http.Get(urlFor(s, "/api/local/health"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var body struct {
+		OK         bool   `json:"ok"`
+		LocalMode  bool   `json:"local_mode"`
+		Port       int    `json:"port"`
+		InstanceID string `json:"instance_id"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK || !body.OK || !body.LocalMode || body.Port != s.Port() || body.InstanceID != s.InstanceID() {
+		t.Fatalf("health status = %d, body = %+v", resp.StatusCode, body)
+	}
+	if calls.Load() != before {
+		t.Fatal("health performed LAN discovery")
+	}
 }
 
 func waitForTVObserverRemoval(t *testing.T, s *Server, code string) {

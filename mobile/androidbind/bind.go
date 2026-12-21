@@ -88,12 +88,12 @@ func Port() int {
 	return server.Port()
 }
 
-// Healthy verifies that the retained server is responding on its loopback port.
-func Healthy() bool {
+// HealthStatus verifies the retained loopback listener without LAN discovery.
+func HealthStatus() string {
 	mu.Lock()
 	defer mu.Unlock()
 	if server == nil || server.Closed() || server.Port() <= 0 {
-		return false
+		return "dead"
 	}
 	client := &http.Client{
 		Timeout:   3 * time.Second,
@@ -103,20 +103,37 @@ func Healthy() bool {
 		},
 	}
 	address := net.JoinHostPort("127.0.0.1", strconv.Itoa(server.Port()))
-	resp, err := client.Get("http://" + address + "/api/local/status")
+	resp, err := client.Get("http://" + address + "/api/local/health")
 	if err != nil {
-		return false
+		var netErr net.Error
+		if errors.As(err, &netErr) && netErr.Timeout() && !server.Closed() {
+			return "unknown"
+		}
+		return "dead"
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "dead"
+	}
 	var status struct {
+		OK         bool   `json:"ok"`
 		LocalMode  bool   `json:"local_mode"`
 		Port       int    `json:"port"`
 		InstanceID string `json:"instance_id"`
 	}
-	return resp.StatusCode == http.StatusOK &&
-		json.NewDecoder(io.LimitReader(resp.Body, 65536)).Decode(&status) == nil &&
-		status.LocalMode && status.Port == server.Port() && status.InstanceID == server.InstanceID()
+	err = json.NewDecoder(io.LimitReader(resp.Body, 65536)).Decode(&status)
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() && !server.Closed() {
+		return "unknown"
+	}
+	if !server.Closed() && resp.StatusCode == http.StatusOK && err == nil &&
+		status.OK && status.LocalMode && status.Port == server.Port() && status.InstanceID == server.InstanceID() {
+		return "healthy"
+	}
+	return "dead"
 }
+
+func Healthy() bool { return HealthStatus() == "healthy" }
 
 func LANURLsJSON() string {
 	mu.Lock()

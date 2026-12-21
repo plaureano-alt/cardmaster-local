@@ -20,6 +20,8 @@ import android.os.IBinder
 import android.os.Looper
 import android.util.Log
 import androidbind.Androidbind
+import java.net.NetworkInterface
+import java.util.Collections
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
 
@@ -81,8 +83,14 @@ class LocalEngineService : Service() {
                 return Androidbind.start(filesDir.resolve("cache").absolutePath, false).toInt()
             }
             override fun port(): Int = Androidbind.port().toInt()
-            override fun healthy(port: Int): Boolean =
-                Androidbind.port().toInt() == port && Androidbind.healthy()
+            override fun health(port: Int): HealthStatus {
+                if (Androidbind.port().toInt() != port) return HealthStatus.DEAD
+                return when (Androidbind.healthStatus()) {
+                    "healthy" -> HealthStatus.HEALTHY
+                    "dead" -> HealthStatus.DEAD
+                    else -> HealthStatus.UNKNOWN
+                }
+            }
             override fun stop() = Androidbind.stop()
         },
         { work -> executor.execute(work) },
@@ -142,7 +150,12 @@ class LocalEngineService : Service() {
     private fun addressesFrom(properties: LinkProperties?): List<String> =
         LanAddresses.filterIpv4Addresses(properties?.linkAddresses.orEmpty().map { it.address })
 
-    private fun syncLanAddresses() = Androidbind.updateLANAddresses(lanNetworks.csv())
+    private fun syncLanAddresses() {
+        val addresses = LanAddresses.mergeWithFallback(
+            LanAddresses.parseCsv(lanNetworks.csv()), lanNetworks.blockedAddresses()
+        ) { name -> NetworkInterface.getByName(name)?.let { Collections.list(it.inetAddresses) }.orEmpty() }
+        Androidbind.updateLANAddresses(addresses)
+    }
 
     private fun promote() {
         val notification = notification()

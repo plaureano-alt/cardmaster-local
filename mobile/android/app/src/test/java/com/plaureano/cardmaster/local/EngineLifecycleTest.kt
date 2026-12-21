@@ -14,10 +14,15 @@ class EngineLifecycleTest {
         var failure: Exception? = null
         var duringStop: (() -> Unit)? = null
         var serving = true
+        var unknown = false
         var closeBeforeFailure = false
 
         override fun port() = currentPort
-        override fun healthy(port: Int) = serving && currentPort == port
+        override fun health(port: Int): HealthStatus = when {
+            !serving || currentPort != port -> HealthStatus.DEAD
+            unknown -> HealthStatus.UNKNOWN
+            else -> HealthStatus.HEALTHY
+        }
         override fun start(): Int {
             starts++
             currentPort = 8764 + starts
@@ -115,6 +120,18 @@ class EngineLifecycleTest {
         assertEquals(1, engine.starts)
         assertEquals(8765, lifecycle.snapshot().port)
         assertEquals(EngineStatus.RUNNING, lifecycle.snapshot().status)
+    }
+
+    @Test fun timeoutKeepsExistingEngineAndPort() {
+        lifecycle.start()
+        drain()
+        engine.unknown = true
+        lifecycle.start()
+        drain()
+        assertEquals(EngineStatus.RUNNING, lifecycle.snapshot().status)
+        assertEquals(8765, lifecycle.snapshot().port)
+        assertEquals(1, engine.starts)
+        assertEquals(0, engine.stops)
     }
 
     @Test fun stalePortIsNotReportedRunningWhenItCannotBeReleased() {

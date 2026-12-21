@@ -2,8 +2,11 @@ package com.plaureano.cardmaster.local
 
 import java.net.Inet4Address
 import java.net.InetAddress
+import java.net.SocketException
 
 internal object LanAddresses {
+    private val hotspotNames = listOf("ap0", "swlan0", "softap0", "wlan0", "wlan1", "bt-pan", "rndis0")
+
     fun isAllowedTransport(
         wifi: Boolean, ethernet: Boolean, bluetooth: Boolean, cellular: Boolean, vpn: Boolean
     ): Boolean = !cellular && !vpn && (wifi || ethernet || bluetooth)
@@ -33,6 +36,23 @@ internal object LanAddresses {
     }
 
     fun formatCsv(addresses: Iterable<String>): String = parseCsv(addresses.joinToString(",")).joinToString(",")
+
+    fun mergeWithFallback(
+        discovered: List<String>,
+        blocked: Set<String>,
+        lookup: (String) -> Iterable<InetAddress>
+    ): String {
+        val fallback = hotspotNames.flatMap { name ->
+            try {
+                filterIpv4Addresses(lookup(name))
+            } catch (_: SocketException) {
+                emptyList()
+            } catch (_: SecurityException) {
+                emptyList()
+            }
+        }.filterNot { it in blocked }
+        return formatCsv(discovered + fallback)
+    }
 }
 
 /** Tracks callback data independently from the potentially stale initial network snapshot. */
@@ -79,4 +99,7 @@ internal class LanNetworkTracker {
 
     @Synchronized fun csv(): String =
         LanAddresses.formatCsv(networks.values.filter { it.allowed }.flatMap { it.addresses })
+
+    @Synchronized fun blockedAddresses(): Set<String> =
+        LanAddresses.parseCsv(networks.values.filterNot { it.allowed }.flatMap { it.addresses }.joinToString(",")).toSet()
 }
