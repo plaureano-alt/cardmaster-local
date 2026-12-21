@@ -130,6 +130,36 @@ final class AppleEngineLifecycleTests: XCTestCase {
         XCTAssertEqual(recovery.engineReady(port: port)?.absoluteString, "http://127.0.0.1:5000/")
     }
 
+    func testWebContentRecoveryBelongsToEachView() {
+        var first = AppleWebContentRecovery()
+        var second = AppleWebContentRecovery()
+        first.request()
+        XCTAssertNil(second.engineReady(port: 4000))
+        XCTAssertEqual(first.engineReady(port: 4000)?.absoluteString, "http://127.0.0.1:4000/")
+        XCTAssertNil(first.engineReady(port: 4000))
+    }
+
+    func testCompletedNavigationCancelsPendingRecoveryForThatView() {
+        var recovery = AppleWebContentRecovery()
+        recovery.request()
+        recovery.navigationSucceeded()
+        XCTAssertNil(recovery.engineReady(port: 4000))
+    }
+
+    func testLocalNavigationFailuresHaveBoundedRetriesAndResetOnSuccess() {
+        var recovery = AppleWebContentRecovery()
+        let local = URL(string: "http://127.0.0.1:4000/")!
+        XCTAssertFalse(recovery.shouldRetryAfterFailure(url: nil, localPort: 4000, cancelled: false))
+        XCTAssertFalse(recovery.shouldRetryAfterFailure(url: URL(string: "https://example.com/")!, localPort: 4000, cancelled: false))
+        XCTAssertFalse(recovery.shouldRetryAfterFailure(url: URL(string: "http://127.0.0.1:4001/")!, localPort: 4000, cancelled: false))
+        XCTAssertFalse(recovery.shouldRetryAfterFailure(url: local, localPort: 4000, cancelled: true))
+        XCTAssertTrue(recovery.shouldRetryAfterFailure(url: local, localPort: 4000, cancelled: false))
+        XCTAssertTrue(recovery.shouldRetryAfterFailure(url: local, localPort: 4000, cancelled: false))
+        XCTAssertFalse(recovery.shouldRetryAfterFailure(url: local, localPort: 4000, cancelled: false))
+        recovery.navigationSucceeded()
+        XCTAssertTrue(recovery.shouldRetryAfterFailure(url: local, localPort: 4000, cancelled: false))
+    }
+
     func testLANURLJSONRejectsMalformedAndNonStringArrays() {
         XCTAssertEqual(AppleEngineLifecycle.parseLANURLsJSON("[\"http://192.168.1.3:5000/\"]"), ["http://192.168.1.3:5000/"])
         XCTAssertEqual(AppleEngineLifecycle.parseLANURLsJSON("bad"), [])

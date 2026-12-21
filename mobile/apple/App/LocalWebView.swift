@@ -11,7 +11,6 @@ typealias NativeWebView = NSViewRepresentable
 struct LocalWebView: NativeWebView {
     let port: Int
     let engine: AppleEngineService
-    let reloadGeneration: Int
 
     func makeCoordinator() -> Coordinator { Coordinator(port: port, engine: engine) }
 
@@ -32,17 +31,16 @@ struct LocalWebView: NativeWebView {
 
     private func update(_ webView: WKWebView, context: Context) {
         context.coordinator.port = port
-        guard context.coordinator.loadedPort != port ||
-              context.coordinator.loadedReloadGeneration != reloadGeneration else { return }
+        guard context.coordinator.loadedPort != port else { return }
         context.coordinator.loadedPort = port
-        context.coordinator.loadedReloadGeneration = reloadGeneration
         webView.load(URLRequest(url: AppleUrlRouter.startURL(port: port)))
     }
 
     final class Coordinator: NSObject, WKNavigationDelegate {
         var port: Int
         var loadedPort = 0
-        var loadedReloadGeneration = -1
+        private var recovery = AppleWebContentRecovery()
+        private var retryTask: Task<Void, Never>?
         private let engine: AppleEngineService
         init(port: Int, engine: AppleEngineService) {
             self.port = port
@@ -50,12 +48,58 @@ struct LocalWebView: NativeWebView {
         }
 
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-            engine.handleWebContentTerminated()
+            retryTask?.cancel()
+            recovery.navigationSucceeded()
+            recover(webView)
+        }
+
+        private func recover(_ webView: WKWebView) {
+            recovery.request()
+            engine.ensureHealthyOrRestart { [weak self, weak webView] port in
+                guard let self, let webView, let port,
+                      let url = self.recovery.engineReady(port: port) else { return }
+                self.port = port
+                self.loadedPort = port
+                webView.load(URLRequest(url: url))
+            }
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            retryTask?.cancel()
+            recovery.navigationSucceeded()
+        }
+
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            retryLocalFailure(webView, error: error)
+        }
+
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            retryLocalFailure(webView, error: error)
+        }
+
+        private func retryLocalFailure(_ webView: WKWebView, error: Error) {
+            let failure = error as NSError
+            let url = (failure.userInfo[NSURLErrorFailingURLErrorKey] as? URL) ??
+                (failure.userInfo[NSURLErrorFailingURLStringErrorKey] as? String).flatMap(URL.init(string:)) ??
+                webView.url
+            let cancelled = failure.domain == NSURLErrorDomain && failure.code == NSURLErrorCancelled
+            guard recovery.shouldRetryAfterFailure(url: url, localPort: engine.port, cancelled: cancelled) else { return }
+            retryTask?.cancel()
+            retryTask = Task { @MainActor [weak self, weak webView] in
+                do { try await Task.sleep(nanoseconds: 1_000_000_000) }
+                catch { return }
+                guard let self, let webView else { return }
+                self.recover(webView)
+            }
         }
 
         func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                      decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
             guard let url = action.request.url else { decisionHandler(.cancel); return }
+            if action.targetFrame?.isMainFrame == true && action.navigationType != .other {
+                retryTask?.cancel()
+                recovery.navigationSucceeded()
+            }
             if AppleUrlRouter.shouldOpenExternally(url: url, localPort: port) {
                 #if os(iOS)
                 UIApplication.shared.open(url)

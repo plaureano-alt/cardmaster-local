@@ -34,7 +34,6 @@ private final class BindBackend: AppleEngineBackend {
 final class AppleEngineService: ObservableObject {
     @Published private(set) var port = 0
     @Published private(set) var instanceID = ""
-    @Published private(set) var webReloadGeneration = 0
     @Published private(set) var localhostOnly: Bool
     @Published private(set) var busy = false
     @Published var confirmRestart = false
@@ -44,7 +43,7 @@ final class AppleEngineService: ObservableObject {
     private let lifecycle: AppleEngineLifecycle
     private let defaults: UserDefaults
     private var desiredMode: Bool?
-    private var webRecovery = AppleWebContentRecovery()
+    private var recoveryWaiters: [(Int?) -> Void] = []
     #if os(macOS)
     private var activity: NSObjectProtocol?
     private var terminationObserver: NSObjectProtocol?
@@ -78,7 +77,7 @@ final class AppleEngineService: ObservableObject {
                     self.port = newPort
                     self.busy = false
                     self.keepAwake()
-                    self.completeWebRecovery(port: newPort)
+                    self.completeRecoveries(port: newPort)
                 }
             } catch {
                 let port = Int(ApplebindPort())
@@ -87,6 +86,7 @@ final class AppleEngineService: ObservableObject {
                     self.busy = false
                     self.keepAwake()
                     self.errorMessage = error.localizedDescription
+                    self.completeRecoveries(port: nil)
                 }
             }
         }
@@ -101,7 +101,7 @@ final class AppleEngineService: ObservableObject {
     func cancelModeChange() {
         desiredMode = nil
         confirmRestart = false
-        if webRecovery.isPending { resume() }
+        if !recoveryWaiters.isEmpty { resume() }
     }
 
     func confirmModeChange() {
@@ -120,7 +120,7 @@ final class AppleEngineService: ObservableObject {
                     self.port = newPort
                     self.busy = false
                     self.keepAwake()
-                    self.completeWebRecovery(port: newPort)
+                    self.completeRecoveries(port: newPort)
                 }
             } catch {
                 let port = Int(ApplebindPort())
@@ -129,20 +129,21 @@ final class AppleEngineService: ObservableObject {
                     self.busy = false
                     self.keepAwake()
                     self.errorMessage = error.localizedDescription
+                    self.completeRecoveries(port: nil)
                 }
             }
         }
     }
 
-    func handleWebContentTerminated() {
-        webRecovery.request()
+    func ensureHealthyOrRestart(completion: @escaping (Int?) -> Void) {
+        recoveryWaiters.append(completion)
         resume()
     }
 
-    private func completeWebRecovery(port: Int) {
-        if webRecovery.engineReady(port: port) != nil {
-            webReloadGeneration += 1
-        }
+    private func completeRecoveries(port: Int?) {
+        let waiters = recoveryWaiters
+        recoveryWaiters.removeAll()
+        waiters.forEach { $0(port) }
     }
 
     private func keepAwake() {

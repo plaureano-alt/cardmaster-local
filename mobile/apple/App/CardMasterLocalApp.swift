@@ -55,7 +55,7 @@ private struct ContentView: View {
             }
             #endif
             if engine.port > 0 {
-                LocalWebView(port: engine.port, engine: engine, reloadGeneration: engine.webReloadGeneration)
+                LocalWebView(port: engine.port, engine: engine)
                     .id(engine.instanceID)
             } else {
                 ProgressView("Starting CardMaster Local…")

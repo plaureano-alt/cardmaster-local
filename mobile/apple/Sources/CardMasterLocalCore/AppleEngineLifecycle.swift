@@ -64,11 +64,26 @@ public final class AppleEngineLifecycle {
 
 public struct AppleWebContentRecovery {
     public private(set) var isPending = false
+    private var retries = 0
 
     public init() {}
 
     public mutating func request() {
         isPending = true
+    }
+
+    public mutating func navigationSucceeded() {
+        retries = 0
+        isPending = false
+    }
+
+    public mutating func shouldRetryAfterFailure(url: URL?, localPort: Int, cancelled: Bool) -> Bool {
+        guard !cancelled, let url,
+              url.scheme?.lowercased() == "http",
+              url.host == "127.0.0.1", url.port == localPort,
+              url.user == nil, url.password == nil, retries < 2 else { return false }
+        retries += 1
+        return true
     }
 
     public mutating func engineReady(port: Int) -> URL? {

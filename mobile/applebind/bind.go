@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"sync"
+	"syscall"
 	"time"
 
 	"cardmaster-local/localengine"
@@ -28,16 +29,22 @@ func Start(cacheDir string, localhostOnly bool) (int, error) {
 	if server != nil {
 		return 0, errors.New("server already started")
 	}
-	s, err := startLocal(localengine.Config{
-		Addr:          ":8765",
-		CacheDir:      cacheDir,
-		LocalhostOnly: localhostOnly,
-	})
-	if err != nil {
-		return 0, err
+	for _, addr := range []string{":8765", ":8766", ":8767", ":8768", ":0"} {
+		s, err := startLocal(localengine.Config{
+			Addr:                addr,
+			DisablePortFallback: true,
+			CacheDir:            cacheDir,
+			LocalhostOnly:       localhostOnly,
+		})
+		if err == nil {
+			server = s
+			return s.Port(), nil
+		}
+		if !errors.Is(err, syscall.EADDRINUSE) || addr == ":0" {
+			return 0, err
+		}
 	}
-	server = s
-	return s.Port(), nil
+	return 0, errors.New("no local port available")
 }
 
 func Port() int {

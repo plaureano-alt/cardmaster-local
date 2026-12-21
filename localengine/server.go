@@ -27,16 +27,17 @@ import (
 )
 
 type Config struct {
-	Addr            string
-	LocalhostOnly   bool
-	CacheDir        string
-	UpstreamOrigin  string
-	UpstreamWS      string
-	LANPollInterval time.Duration
-	TVAttachGrace   time.Duration
-	LANAddresses    func() ([]string, error)
-	lanPollTicks    <-chan time.Time
-	lanListen       func(string, string) (net.Listener, error)
+	Addr                string
+	DisablePortFallback bool
+	LocalhostOnly       bool
+	CacheDir            string
+	UpstreamOrigin      string
+	UpstreamWS          string
+	LANPollInterval     time.Duration
+	TVAttachGrace       time.Duration
+	LANAddresses        func() ([]string, error)
+	lanPollTicks        <-chan time.Time
+	lanListen           func(string, string) (net.Listener, error)
 }
 
 type Server struct {
@@ -110,7 +111,7 @@ func startWithLANIPs(cfg Config, lanIPsFn func() ([]string, error)) (*Server, er
 		return nil, err
 	}
 	listener, err := listenExclusive(network, net.JoinHostPort(host, port))
-	if isAddressInUse(err) && port != "0" {
+	if isAddressInUse(err) && port != "0" && !cfg.DisablePortFallback {
 		listener, err = listenExclusive(network, net.JoinHostPort(host, "0"))
 	}
 	if err != nil {
