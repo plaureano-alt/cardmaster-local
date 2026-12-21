@@ -19,7 +19,8 @@ func TestReadinessAndStdinShutdown(t *testing.T) {
 	if output, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build locald: %v\n%s", err, output)
 	}
-	cmd := exec.Command(bin, "-addr", "127.0.0.1:0", "-cache-dir", t.TempDir())
+	cmd := exec.Command(bin, "-addr", "127.0.0.1:0", "-cache-dir", t.TempDir(),
+		"-upstream-origin", "http://127.0.0.1:1", "-upstream-ws", "ws://127.0.0.1:1/ws")
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -97,7 +98,8 @@ func TestExplicitCacheWithoutHome(t *testing.T) {
 	if output, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build locald: %v\n%s", err, output)
 	}
-	cmd := exec.Command(bin, "-addr", "127.0.0.1:0", "-cache-dir", t.TempDir())
+	cmd := exec.Command(bin, "-addr", "127.0.0.1:0", "-cache-dir", t.TempDir(),
+		"-upstream-origin", "http://127.0.0.1:1", "-upstream-ws", "ws://127.0.0.1:1/ws")
 	cmd.Env = append(os.Environ(), "HOME=", "XDG_CACHE_HOME=")
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -131,7 +133,8 @@ func TestIPv6ReadinessURL(t *testing.T) {
 	if output, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build locald: %v\n%s", err, output)
 	}
-	cmd := exec.Command(bin, "-addr", "[::1]:0", "-cache-dir", t.TempDir())
+	cmd := exec.Command(bin, "-addr", "[::1]:0", "-cache-dir", t.TempDir(),
+		"-upstream-origin", "http://127.0.0.1:1", "-upstream-ws", "ws://127.0.0.1:1/ws")
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatal(err)

@@ -29,6 +29,117 @@ import (
 	"cardmaster-local/server/ws"
 )
 
+func TestEmptyHomeReturnsWhileBootRefreshIsBlocked(t *testing.T) {
+	started := make(chan struct{}, 2)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		started <- struct{}{}
+		<-r.Context().Done()
+	}))
+	defer upstream.Close()
+	s := startTestServer(t, Config{UpstreamOrigin: upstream.URL})
+	<-started
+	request := httptest.NewRequest("GET", "/api/home?lang=en", nil)
+	recorder := httptest.NewRecorder()
+	start := time.Now()
+	s.home(recorder, request)
+	if elapsed := time.Since(start); elapsed >= 10*time.Millisecond {
+		t.Fatalf("empty home blocked for %v", elapsed)
+	}
+	var home map[string]any
+	if err := json.Unmarshal(recorder.Body.Bytes(), &home); err != nil {
+		t.Fatal(err)
+	}
+	if home["syncing"] != true || home["local_mode"] != true {
+		t.Fatalf("expected syncing local response: %v", home)
+	}
+}
+
+func TestLeaderboardIncludesGameCacheTime(t *testing.T) {
+	dir := t.TempDir()
+	seed := `{"home_en":{},"home_pt":{},"cached_at":"2026-12-20T00:00:00Z","top10":{"king":{"game":"king","rows":[],"cached_at":"2026-12-21T10:00:00Z"},"sueca":{"game":"sueca","rows":[],"cached_at":"2026-12-19T10:00:00Z"}}}`
+	if err := os.WriteFile(filepath.Join(dir, "cache.json"), []byte(seed), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s := startTestServer(t, Config{CacheDir: dir})
+	c := dialTest(t, s)
+	sendTest(t, c, `{"v":0,"t":"req_leaderboard","game":"king"}`)
+	msg := readUntil(t, c, "leaderboard")
+	if msg["cached_at"] != "2026-12-21T10:00:00Z" {
+		t.Fatalf("missing game-specific timestamp: %v", msg)
+	}
+}
+
+func TestNewsRefreshKeepsValidImagesWhenAnotherFails(t *testing.T) {
+	var revision atomic.Bool
+	good := "/magazine-asset/" + strings.Repeat("a", 64) + ".png"
+	bad := "/magazine-asset/" + strings.Repeat("b", 64) + ".png"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/home" {
+			items := []map[string]string{{"title": "old", "image": good}}
+			if revision.Load() {
+				items = []map[string]string{{"title": "new", "image": bad}, {"title": "valid", "image": good}}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"clippings": items})
+		} else if r.URL.Path == bad {
+			http.Error(w, "offline", http.StatusServiceUnavailable)
+		} else {
+			_ = png.Encode(w, image.NewRGBA(image.Rect(0, 0, 4, 4)))
+		}
+	}))
+	defer upstream.Close()
+	s := startTestServer(t, Config{UpstreamOrigin: upstream.URL})
+	<-s.startHomeRefresh(true)
+	revision.Store(true)
+	s.refreshHome()
+	s.cacheMu.RLock()
+	raw := append([]byte(nil), s.cache.HomeEN...)
+	s.cacheMu.RUnlock()
+	var home struct {
+		Clippings []struct {
+			Title string `json:"title"`
+			Image string `json:"image"`
+		} `json:"clippings"`
+	}
+	if err := json.Unmarshal(raw, &home); err != nil || len(home.Clippings) != 2 ||
+		home.Clippings[0].Title != "new" || home.Clippings[0].Image != "" || home.Clippings[1].Image == "" {
+		t.Fatalf("unexpected refreshed news: %s (%v)", raw, err)
+	}
+}
+
+func TestUnsupportedNewsImagesDoNotAbortRefresh(t *testing.T) {
+	for _, ext := range []string{"webp", "svg"} {
+		t.Run(ext, func(t *testing.T) {
+			var revision atomic.Bool
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/home" {
+					imageURL := "/magazine-asset/" + strings.Repeat("a", 64) + ".png"
+					title := "old"
+					if revision.Load() {
+						imageURL = "/magazine-asset/" + strings.Repeat("c", 64) + "." + ext
+						title = "new"
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"title": title, "image": imageURL})
+				} else if strings.HasSuffix(r.URL.Path, ".png") {
+					_ = png.Encode(w, image.NewRGBA(image.Rect(0, 0, 4, 4)))
+				} else {
+					_, _ = io.WriteString(w, "unsupported")
+				}
+			}))
+			defer upstream.Close()
+			s := startTestServer(t, Config{UpstreamOrigin: upstream.URL})
+			<-s.startHomeRefresh(true)
+			revision.Store(true)
+			s.refreshHome()
+			s.cacheMu.RLock()
+			raw := string(s.cache.HomeEN)
+			s.cacheMu.RUnlock()
+			if !strings.Contains(raw, `"title":"new"`) || !strings.Contains(raw, `"image":""`) {
+				t.Fatalf("unsupported image broke news: %s", raw)
+			}
+		})
+	}
+}
+
 func TestUpstreamTimeoutAndErrorPreservesCache(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/ws" {
@@ -93,7 +204,7 @@ func TestTopRefreshIsCachedForNextStart(t *testing.T) {
 		if !ok || request.Game != "sueca" {
 			return
 		}
-		data, _ := protocol.Encode(protocol.Leaderboard{Game: "sueca", Rows: []protocol.LeaderboardEntry{{Rank: 1, Key: "first", Rating: 1800}}})
+		data, _ := protocol.Encode(protocol.Leaderboard{Game: "sueca", CachedAt: "1999-01-01T00:00:00Z", Rows: []protocol.LeaderboardEntry{{Rank: 1, Key: "first", Rating: 1800}}})
 		_ = c.WriteText(data)
 	}))
 	defer upstream.Close()
@@ -101,7 +212,13 @@ func TestTopRefreshIsCachedForNextStart(t *testing.T) {
 	s := startTestServer(t, Config{CacheDir: dir, UpstreamOrigin: upstream.URL, UpstreamWS: "ws" + strings.TrimPrefix(upstream.URL, "http") + "/ws"})
 	c := dialTest(t, s)
 	sendTest(t, c, `{"v":0,"t":"req_leaderboard","game":"sueca"}`)
-	readUntil(t, c, "leaderboard")
+	first := readUntil(t, c, "leaderboard")
+	if _, err := time.Parse(time.RFC3339, fmt.Sprint(first["cached_at"])); err != nil {
+		t.Fatalf("fresh leaderboard lacks cache time: %v", first)
+	}
+	if first["cached_at"] == "1999-01-01T00:00:00Z" {
+		t.Fatalf("leaderboard reused upstream time instead of local cache time: %v", first)
+	}
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		raw, err := os.ReadFile(filepath.Join(dir, "cache.json"))
@@ -374,7 +491,7 @@ func TestBootBoardsAndConcurrentFreshReplies(t *testing.T) {
 	}
 }
 
-func TestFirstHomeWaitsForOnlineRefreshAndFallsBackOffline(t *testing.T) {
+func TestFirstHomeReturnsImmediatelyAndRefreshesOnline(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		time.Sleep(100 * time.Millisecond)
 		_ = json.NewEncoder(w).Encode(map[string]any{"manuals": []map[string]string{{"title": "Fresh news"}}})
@@ -387,8 +504,18 @@ func TestFirstHomeWaitsForOnlineRefreshAndFallsBackOffline(t *testing.T) {
 	}
 	body, err := io.ReadAll(resp.Body)
 	resp.Body.Close()
+	if err != nil || !strings.Contains(string(body), `"syncing":true`) {
+		t.Fatalf("first home missed syncing status: %s (%v)", body, err)
+	}
+	<-s.startHomeRefresh(true)
+	resp, err = http.Get(urlFor(s, "/api/home?lang=en"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err = io.ReadAll(resp.Body)
+	resp.Body.Close()
 	if err != nil || !strings.Contains(string(body), "Fresh news") {
-		t.Fatalf("first home missed online data: %s (%v)", body, err)
+		t.Fatalf("refreshed home missed online data: %s (%v)", body, err)
 	}
 	offline := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "offline", http.StatusServiceUnavailable)
@@ -417,12 +544,12 @@ func TestFirstHomeWaitsForOnlineRefreshAndFallsBackOffline(t *testing.T) {
 	}
 	body, err = io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if err != nil || time.Since(start) > 3500*time.Millisecond || !strings.Contains(string(body), `"local_mode":true`) {
+	if err != nil || time.Since(start) > 500*time.Millisecond || !strings.Contains(string(body), `"local_mode":true`) {
 		t.Fatalf("timed-out home: %s (%v, %v)", body, err, time.Since(start))
 	}
 }
 
-func TestFirstHomeWaitsForSlowOnlineLanguages(t *testing.T) {
+func TestSlowOnlineLanguagesRefreshInBackground(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		time.Sleep(1800 * time.Millisecond)
 		_ = json.NewEncoder(w).Encode(map[string]any{"manuals": []map[string]string{{"title": "slow online"}}})
@@ -436,8 +563,18 @@ func TestFirstHomeWaitsForSlowOnlineLanguages(t *testing.T) {
 	}
 	data, err := io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if err != nil || !strings.Contains(string(data), "slow online") || time.Since(start) > 3500*time.Millisecond {
-		t.Fatalf("slow first home: %s (%v, %v)", data, err, time.Since(start))
+	if err != nil || !strings.Contains(string(data), `"syncing":true`) || time.Since(start) > 500*time.Millisecond {
+		t.Fatalf("slow first home blocked: %s (%v, %v)", data, err, time.Since(start))
+	}
+	<-s.startHomeRefresh(true)
+	resp, err = http.Get(urlFor(s, "/api/home?lang=en"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil || !strings.Contains(string(data), "slow online") {
+		t.Fatalf("background home missing: %s (%v)", data, err)
 	}
 }
 
@@ -558,7 +695,7 @@ func TestPruneKeepsEveryCommittedReference(t *testing.T) {
 	}
 }
 
-func TestFailedThumbnailRefreshPreservesLegacyCache(t *testing.T) {
+func TestFailedThumbnailRefreshReplacesLegacyNewsWithoutImage(t *testing.T) {
 	dir := t.TempDir()
 	assets := filepath.Join(dir, "assets")
 	if err := os.Mkdir(assets, 0700); err != nil {
@@ -583,11 +720,11 @@ func TestFailedThumbnailRefreshPreservesLegacyCache(t *testing.T) {
 	s := startTestServer(t, Config{CacheDir: dir, UpstreamOrigin: upstream.URL})
 	s.refreshHome()
 	raw, err := os.ReadFile(filepath.Join(dir, "cache.json"))
-	if err != nil || !strings.Contains(string(raw), name) {
-		t.Fatalf("legacy reference lost: %s (%v)", raw, err)
+	if err != nil || !strings.Contains(string(raw), `"title":"New"`) || !strings.Contains(string(raw), `"image":""`) {
+		t.Fatalf("news not refreshed without unsupported image: %s (%v)", raw, err)
 	}
-	if _, err := os.Stat(filepath.Join(assets, name)); err != nil {
-		t.Fatalf("legacy asset lost: %v", err)
+	if _, err := os.Stat(filepath.Join(assets, name)); !os.IsNotExist(err) {
+		t.Fatalf("unreferenced legacy asset retained: %v", err)
 	}
 }
 
@@ -764,8 +901,18 @@ func TestEmptyHomeRetriesAfterBootRefreshFails(t *testing.T) {
 	}
 	body, err := io.ReadAll(resp.Body)
 	resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-s.startHomeRefresh(true)
+	resp, err = http.Get(urlFor(s, "/api/home?lang=en"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err = io.ReadAll(resp.Body)
+	resp.Body.Close()
 	if err != nil || !strings.Contains(string(body), "recovered") {
-		t.Fatalf("empty home did not retry: %s (%v)", body, err)
+		t.Fatalf("empty home did not retry in background: %s (%v)", body, err)
 	}
 }
 

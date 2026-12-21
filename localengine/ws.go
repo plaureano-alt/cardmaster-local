@@ -452,6 +452,8 @@ func (s *Server) dispatchBound(c *connection, msg any) {
 	seat := c.seat.Index
 	var err error
 	switch m := msg.(type) {
+	case *protocol.Emote:
+		_, err = c.room.SendEmote(c.seat, m.Emote, time.Now())
 	case *protocol.RoomRename:
 		err = c.room.Rename(seat, live.SanitizeRoomName(m.Name))
 		if err == nil {

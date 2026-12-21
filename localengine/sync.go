@@ -99,12 +99,8 @@ func (s *Server) refreshHome() {
 	s.cacheMu.RUnlock()
 	found := map[string]string{}
 	assets := map[string][]byte{}
-	missing := false
 	for i := range homes {
-		s.rewriteImages(homes[i], found, assets, prior, &missing)
-	}
-	if missing && hasPrevious {
-		return
+		s.rewriteImages(homes[i], found, assets, prior)
 	}
 	s.cacheMu.Lock()
 	defer s.cacheMu.Unlock()

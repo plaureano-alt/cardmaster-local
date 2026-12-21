@@ -119,7 +119,11 @@ func (s *Server) reconcileLANLocked() error {
 		if _, exists := s.lanListeners[address]; exists {
 			continue
 		}
-		raw, err := listenExclusive("tcp4", net.JoinHostPort(address, portString(s.Port())))
+		listen := s.cfg.lanListen
+		if listen == nil {
+			listen = listenExclusive
+		}
+		raw, err := listen("tcp4", net.JoinHostPort(address, portString(s.Port())))
 		if err != nil {
 			if isPermissionError(err) {
 				s.lanDenied = err

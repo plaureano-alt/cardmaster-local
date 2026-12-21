@@ -28,6 +28,12 @@ class PolicyTests(unittest.TestCase):
     def test_valid_tree(self):
         self.check(True)
 
+    def test_release_workflow_builds_macos_universal_sidecar_and_bundle(self):
+        workflow = Path(__file__).with_name("workflows").joinpath("release.yml").read_text()
+        for required in ("universal-apple-darwin", "aarch64-apple-darwin", "x86_64-apple-darwin",
+                         "rustup target add", "lipo -create", "cargo tauri build --target"):
+            self.assertIn(required, workflow)
+
     def test_rejects_unlisted_and_missing_server_entries(self):
         (self.root / "server" / "extra").mkdir()
         self.check(False)

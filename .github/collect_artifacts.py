@@ -1,10 +1,11 @@
 """Copy desktop bundles and write SHA-256 checksums for CI."""
 from hashlib import sha256
+import os
 from pathlib import Path
 import shutil
 import sys
 
-root = Path("desktop/target/release/bundle")
+root = Path(os.environ.get("BUNDLE_ROOT", "desktop/target/release/bundle"))
 destination = Path("release-artifacts")
 destination.mkdir(exist_ok=True)
 extensions = {".dmg", ".appimage", ".deb", ".msi", ".exe"}

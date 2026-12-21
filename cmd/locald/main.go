@@ -18,11 +18,14 @@ func run() error {
 	addr := flag.String("addr", ":8765", "listen address")
 	loopback := flag.Bool("localhost-only", false, "listen only on loopback")
 	cacheDir := flag.String("cache-dir", "", "cache directory (defaults to the user cache)")
+	upstreamOrigin := flag.String("upstream-origin", "", "news upstream origin (default: CardMaster)")
+	upstreamWS := flag.String("upstream-ws", "", "leaderboard upstream websocket (default: CardMaster)")
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	srv, err := localengine.Start(localengine.Config{Addr: *addr, LocalhostOnly: *loopback, CacheDir: *cacheDir})
+	srv, err := localengine.Start(localengine.Config{Addr: *addr, LocalhostOnly: *loopback, CacheDir: *cacheDir,
+		UpstreamOrigin: *upstreamOrigin, UpstreamWS: *upstreamWS})
 	if err != nil {
 		return err
 	}

@@ -29,6 +29,8 @@ type Config struct {
 	UpstreamOrigin  string
 	UpstreamWS      string
 	LANPollInterval time.Duration
+	lanPollTicks    <-chan time.Time
+	lanListen       func(string, string) (net.Listener, error)
 }
 
 type Server struct {
@@ -189,13 +191,17 @@ func (s *Server) Port() int { return s.listener.Addr().(*net.TCPAddr).Port }
 func (s *Server) InstanceID() string { return s.instanceID }
 
 func (s *Server) pollLAN() {
-	ticker := time.NewTicker(s.cfg.LANPollInterval)
-	defer ticker.Stop()
+	ticks := s.cfg.lanPollTicks
+	if ticks == nil {
+		ticker := time.NewTicker(s.cfg.LANPollInterval)
+		defer ticker.Stop()
+		ticks = ticker.C
+	}
 	for {
 		select {
 		case <-s.ctx.Done():
 			return
-		case <-ticker.C:
+		case <-ticks:
 			s.lanMu.Lock()
 			if !s.lanClosed {
 				_ = s.syncLANLocked()
@@ -304,18 +310,13 @@ func (s *Server) home(w http.ResponseWriter, r *http.Request) {
 	cachedAt := s.cache.CachedAt
 	s.cacheMu.RUnlock()
 	if empty {
-		if done := s.startHomeRefresh(true); done != nil {
-			timer := time.NewTimer(3 * time.Second)
-			select {
-			case <-done:
-			case <-timer.C:
-			case <-r.Context().Done():
-			}
-			timer.Stop()
-		}
+		s.startHomeRefresh(true)
 	} else if when, err := time.Parse(time.RFC3339, cachedAt); err != nil || time.Since(when) > 30*time.Second {
 		s.startHomeRefresh(false)
 	}
+	s.homeMu.Lock()
+	syncing := s.homeFlight != nil
+	s.homeMu.Unlock()
 	s.cacheMu.RLock()
 	raw = s.cache.HomeEN
 	if lang == "pt" {
@@ -329,6 +330,7 @@ func (s *Server) home(w http.ResponseWriter, r *http.Request) {
 	home["cached_at"] = s.cache.CachedAt
 	s.cacheMu.RUnlock()
 	home["local_mode"] = true
+	home["syncing"] = syncing
 	home["lan_urls"] = s.LANURLs()
 	for _, key := range []string{"manuals", "clippings", "meet_players"} {
 		if _, ok := home[key]; !ok {

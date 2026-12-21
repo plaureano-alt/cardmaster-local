@@ -1,13 +1,47 @@
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
     net::{IpAddr, SocketAddr, TcpStream},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{mpsc, Mutex},
     thread,
     time::{Duration, Instant},
 };
-use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{
+    menu::{CheckMenuItem, Menu, Submenu},
+    Manager, WebviewUrl, WebviewWindowBuilder,
+};
+
+fn read_localhost_only(path: &Path) -> io::Result<bool> {
+    match std::fs::read(path) {
+        Ok(data) => {
+            let value: serde_json::Value =
+                serde_json::from_slice(&data).map_err(io::Error::other)?;
+            value["localhost_only"].as_bool().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid network setting")
+            })
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+fn write_localhost_only(path: &Path, localhost_only: bool) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("missing settings directory"))?;
+    std::fs::create_dir_all(parent)?;
+    let temp = path.with_extension("tmp");
+    std::fs::write(
+        &temp,
+        serde_json::json!({"localhost_only": localhost_only}).to_string(),
+    )?;
+    std::fs::rename(temp, path)
+}
+
+fn sidecar_args(localhost_only: bool) -> Vec<String> {
+    vec![format!("-localhost-only={localhost_only}")]
+}
 
 fn readiness_url(line: &str) -> Result<String, String> {
     let value: serde_json::Value = serde_json::from_str(line).map_err(|e| e.to_string())?;
@@ -130,9 +164,22 @@ impl Drop for Sidecar {
     }
 }
 
-fn start_sidecar(path: PathBuf) -> Result<(Sidecar, String), Box<dyn std::error::Error>> {
+fn start_sidecar(
+    path: PathBuf,
+    localhost_only: bool,
+) -> Result<(Sidecar, String), Box<dyn std::error::Error>> {
+    start_sidecar_with_args(path, localhost_only, &[])
+}
+
+fn start_sidecar_with_args(
+    path: PathBuf,
+    localhost_only: bool,
+    extra: &[&str],
+) -> Result<(Sidecar, String), Box<dyn std::error::Error>> {
     let mut child = Sidecar(
         Command::new(path)
+            .args(sidecar_args(localhost_only))
+            .args(extra)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?,
@@ -173,11 +220,113 @@ fn start_sidecar(path: PathBuf) -> Result<(Sidecar, String), Box<dyn std::error:
     }
 }
 
+fn restart_sidecar(
+    old: Option<Sidecar>,
+    path: PathBuf,
+    settings: &Path,
+    localhost_only: bool,
+    extra: &[&str],
+) -> Result<(Sidecar, String), Box<dyn std::error::Error>> {
+    drop(old);
+    let (child, url) = start_sidecar_with_args(path, localhost_only, extra)?;
+    write_localhost_only(settings, localhost_only)?;
+    Ok((child, url))
+}
+
+struct RuntimeState {
+    sidecar: Option<Sidecar>,
+    path: PathBuf,
+    settings: PathBuf,
+    localhost_only: bool,
+    restarting: bool,
+    exiting: bool,
+}
+
 fn main() {
     let app = tauri::Builder::default()
         .setup(|app| {
-            let (sidecar, url) = start_sidecar(sidecar_path(app)?)?;
-            app.manage(Mutex::new(Some(sidecar)));
+            let path = sidecar_path(app)?;
+            let settings = app.path().app_config_dir()?.join("settings.json");
+            let localhost_only = read_localhost_only(&settings)?;
+            let (sidecar, url) = start_sidecar(path.clone(), localhost_only)?;
+            app.manage(Mutex::new(RuntimeState {
+                sidecar: Some(sidecar),
+                path,
+                settings,
+                localhost_only,
+                restarting: false,
+                exiting: false,
+            }));
+            let toggle = CheckMenuItem::with_id(
+                app,
+                "localhost-only",
+                "Localhost-Only Mode (Disable LAN)",
+                true,
+                localhost_only,
+                None::<&str>,
+            )?;
+            let network = Submenu::with_items(app, "Network", true, &[&toggle])?;
+            let menu = match app.menu() {
+                Some(menu) => menu,
+                None => Menu::default(app.handle())?,
+            };
+            menu.append(&network)?;
+            app.set_menu(menu)?;
+            app.on_menu_event(move |app, event| {
+                if event.id().as_ref() != "localhost-only" {
+                    return;
+                }
+                let state = app.state::<Mutex<RuntimeState>>();
+                let (path, settings, old_mode, next, old_child) = {
+                    let Ok(mut state) = state.lock() else { return };
+                    if state.restarting || state.exiting {
+                        return;
+                    }
+                    state.restarting = true;
+                    (
+                        state.path.clone(),
+                        state.settings.clone(),
+                        state.localhost_only,
+                        !state.localhost_only,
+                        state.sidecar.take(),
+                    )
+                };
+                let _ = toggle.set_enabled(false);
+                let app = app.clone();
+                let toggle = toggle.clone();
+                thread::spawn(move || {
+                    let result = restart_sidecar(old_child, path.clone(), &settings, next, &[]);
+                    let (child, url, mode) = match result {
+                        Ok((child, url)) => (Some(child), Some(url), next),
+                        Err(err) => {
+                            eprintln!("network mode restart failed: {err}");
+                            match start_sidecar(path, old_mode) {
+                                Ok((child, url)) => (Some(child), Some(url), old_mode),
+                                Err(err) => {
+                                    eprintln!("network mode recovery failed: {err}");
+                                    (None, None, old_mode)
+                                }
+                            }
+                        }
+                    };
+                    let state = app.state::<Mutex<RuntimeState>>();
+                    if let Ok(mut state) = state.lock() {
+                        if state.exiting {
+                            return;
+                        }
+                        state.sidecar = child;
+                        state.localhost_only = mode;
+                        state.restarting = false;
+                    }
+                    if let (Some(window), Some(url)) = (app.get_webview_window("main"), url) {
+                        if let Ok(url) = url.parse() {
+                            let _ = window.navigate(url);
+                        }
+                    }
+                    let _ = toggle.set_checked(mode);
+                    let _ = toggle.set_enabled(true);
+                });
+            });
             WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url.parse()?))
                 .title("CardMaster Local")
                 .inner_size(1280.0, 800.0)
@@ -192,9 +341,10 @@ fn main() {
             event,
             tauri::RunEvent::Exit | tauri::RunEvent::ExitRequested { .. }
         ) {
-            if let Some(state) = app.try_state::<Mutex<Option<Sidecar>>>() {
-                if let Ok(mut child) = state.lock() {
-                    child.take();
+            if let Some(state) = app.try_state::<Mutex<RuntimeState>>() {
+                if let Ok(mut state) = state.lock() {
+                    state.exiting = true;
+                    state.sidecar.take();
                 }
             }
         }
@@ -203,7 +353,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{readiness_instance, readiness_url, start_sidecar, status_matches};
+    use super::{readiness_instance, readiness_url, start_sidecar_with_args, status_matches};
     use std::{
         io::{BufRead, BufReader, Write},
         net::TcpListener,
@@ -212,6 +362,62 @@ mod tests {
         thread,
         time::Duration,
     };
+
+    #[test]
+    fn localhost_only_setting_persists_and_defaults_to_lan() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("settings-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        assert!(!super::read_localhost_only(&path).unwrap());
+        super::write_localhost_only(&path, true).unwrap();
+        assert!(super::read_localhost_only(&path).unwrap());
+        super::write_localhost_only(&path, false).unwrap();
+        assert!(!super::read_localhost_only(&path).unwrap());
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn sidecar_args_include_explicit_network_mode() {
+        assert_eq!(super::sidecar_args(true), vec!["-localhost-only=true"]);
+        assert_eq!(super::sidecar_args(false), vec!["-localhost-only=false"]);
+    }
+
+    #[test]
+    fn restart_changes_mode_and_saves_setting() {
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("restart-test-{}", std::process::id()));
+        std::fs::create_dir(&base).unwrap();
+        let cache = base.join("cache");
+        let settings = base.join("settings.json");
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("binaries")
+            .join(format!(
+                "locald-{}{}",
+                env!("TAURI_ENV_TARGET_TRIPLE"),
+                if cfg!(windows) { ".exe" } else { "" }
+            ));
+        let args = [
+            "-addr=127.0.0.1:0",
+            "-upstream-origin=http://127.0.0.1:1",
+            "-upstream-ws=ws://127.0.0.1:1/ws",
+            "-cache-dir",
+            cache.to_str().unwrap(),
+        ];
+        let (old, _) = start_sidecar_with_args(path.clone(), false, &args).unwrap();
+        let (new, url) = super::restart_sidecar(Some(old), path, &settings, true, &args).unwrap();
+        assert!(super::read_localhost_only(&settings).unwrap());
+        let port = url.rsplit(':').next().unwrap().parse::<u16>().unwrap();
+        assert!(TcpStream::connect_timeout(
+            &([127, 0, 0, 1], port).into(),
+            Duration::from_millis(500)
+        )
+        .is_ok());
+        drop(new);
+    }
 
     #[test]
     fn readiness_requires_matching_loopback_url_and_valid_port() {
@@ -263,7 +469,21 @@ mod tests {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("binaries")
             .join(name);
-        let (sidecar, url) = start_sidecar(path).expect("sidecar must start");
+        let cache = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("sidecar-cache-test-{}", std::process::id()));
+        std::fs::create_dir(&cache).expect("unique test cache");
+        let (sidecar, url) = start_sidecar_with_args(
+            path,
+            false,
+            &[
+                "-upstream-origin=http://127.0.0.1:1",
+                "-upstream-ws=ws://127.0.0.1:1/ws",
+                "-cache-dir",
+                cache.to_str().unwrap(),
+            ],
+        )
+        .expect("sidecar must start");
         let port = url.rsplit(':').next().unwrap().parse::<u16>().unwrap();
         assert_ne!(port, 8765);
         let addr = ([127, 0, 0, 1], port).into();

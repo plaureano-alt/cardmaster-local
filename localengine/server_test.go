@@ -68,6 +68,24 @@ func sendTest(t *testing.T, c *ws.Client, raw string) {
 	}
 }
 
+func TestEmoteBroadcastToRoom(t *testing.T) {
+	s := startTestServer(t, Config{})
+	c := dialTest(t, s)
+	sendTest(t, c, `{"v":0,"t":"room_create","game":"king","nick":"Tester"}`)
+	readUntil(t, c, "seat_assigned")
+	room := readUntil(t, c, "room")
+	peer := dialTest(t, s)
+	sendTest(t, peer, fmt.Sprintf(`{"v":0,"t":"join","code":%q}`, room["code"]))
+	readUntil(t, peer, "seat_assigned")
+	sendTest(t, c, `{"v":0,"t":"emote","emote":"palmas"}`)
+	for _, client := range []*ws.Client{c, peer} {
+		msg := readUntil(t, client, "emote")
+		if msg["emote"] != "palmas" || msg["seat"] != float64(0) {
+			t.Fatalf("unexpected emote: %v", msg)
+		}
+	}
+}
+
 func readUntil(t *testing.T, c *ws.Client, kind string) map[string]any {
 	t.Helper()
 	result := make(chan map[string]any, 1)
@@ -406,26 +424,47 @@ func TestLANBackgroundBindsNewInterfaceWhileIdle(t *testing.T) {
 	}
 }
 
+type advertisedListener struct {
+	net.Listener
+	address *net.TCPAddr
+}
+
+func (l *advertisedListener) Addr() net.Addr { return l.address }
+
 func TestStartRecoversFromInitialLANDiscoveryFailure(t *testing.T) {
-	addresses, err := candidateLANAddresses()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(addresses) == 0 {
-		t.Skip("no LAN address available for interface simulation")
-	}
-	address := addresses[0]
+	address := "192.0.2.24"
+	ticks := make(chan time.Time)
+	reconciled := make(chan struct{}, 1)
+	bound := make(chan net.Addr, 1)
 	calls := 0
 	lookup := func() ([]string, error) {
 		calls++
 		if calls == 1 {
 			return nil, fmt.Errorf("synthetic interface lookup failure")
 		}
+		reconciled <- struct{}{}
 		return []string{address}, nil
 	}
 	s, err := startWithLANIPs(Config{
-		Addr: ":0", CacheDir: t.TempDir(), LANPollInterval: time.Second,
+		Addr: ":0", CacheDir: t.TempDir(), lanPollTicks: ticks,
 		UpstreamOrigin: "http://127.0.0.1:1", UpstreamWS: "ws://127.0.0.1:1/ws",
+		lanListen: func(network, target string) (net.Listener, error) {
+			_, port, err := net.SplitHostPort(target)
+			if err != nil {
+				return nil, err
+			}
+			ln, err := listenExclusive("tcp4", "127.0.0.1:0")
+			if err != nil {
+				return nil, err
+			}
+			bound <- ln.Addr()
+			p, err := net.LookupPort("tcp", port)
+			if err != nil {
+				ln.Close()
+				return nil, err
+			}
+			return &advertisedListener{Listener: ln, address: &net.TCPAddr{IP: net.ParseIP(address), Port: p}}, nil
+		},
 	}, lookup)
 	if err != nil {
 		t.Fatalf("solo startup failed after LAN discovery error: %v", err)
@@ -450,25 +489,21 @@ func TestStartRecoversFromInitialLANDiscoveryFailure(t *testing.T) {
 		t.Fatalf("loopback status = %d", resp.StatusCode)
 	}
 
-	// Observe the listener without invoking LANURLs, which may reconcile on demand.
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		s.lanMu.Lock()
-		listener := s.lanListeners[address]
-		s.lanMu.Unlock()
-		if listener != nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("background reconciliation did not recover")
-		}
-		time.Sleep(10 * time.Millisecond)
+	// Drive the background poll without invoking the on-demand reconciliation.
+	ticks <- time.Now()
+	<-reconciled
+	owned := <-bound
+	s.lanMu.Lock()
+	listener := s.lanListeners[address]
+	s.lanMu.Unlock()
+	if listener == nil {
+		t.Fatal("background reconciliation did not recover")
 	}
 	want := "http://" + net.JoinHostPort(address, fmt.Sprint(s.Port()))
 	if got := s.LANURLs(); len(got) != 1 || got[0] != want {
 		t.Fatalf("recovered LAN URLs = %v, want %s", got, want)
 	}
-	other, err := net.Listen("tcp4", strings.TrimPrefix(want, "http://"))
+	other, err := net.Listen("tcp4", owned.String())
 	if err == nil {
 		_ = other.Close()
 		t.Fatal("recovered LAN address was not exclusively bound")

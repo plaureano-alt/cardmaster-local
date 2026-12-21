@@ -232,6 +232,7 @@ func (s *Server) refreshTop(game string) (protocol.Leaderboard, error) {
 	if err != nil {
 		return board, err
 	}
+	board.CachedAt = time.Now().UTC().Format(time.RFC3339)
 	s.cacheMu.Lock()
 	defer s.cacheMu.Unlock()
 	if s.ctx.Err() != nil {

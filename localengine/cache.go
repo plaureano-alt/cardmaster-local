@@ -380,15 +380,15 @@ func (s *Server) fetchWithContext(ctx context.Context, path string, limit int64)
 	return data, nil
 }
 
-func (s *Server) rewriteImages(value any, found map[string]string, assets map[string][]byte, prior map[string]string, missing *bool) any {
+func (s *Server) rewriteImages(value any, found map[string]string, assets map[string][]byte, prior map[string]string) any {
 	switch v := value.(type) {
 	case map[string]any:
 		for key, item := range v {
-			v[key] = s.rewriteImages(item, found, assets, prior, missing)
+			v[key] = s.rewriteImages(item, found, assets, prior)
 		}
 	case []any:
 		for i, item := range v {
-			v[i] = s.rewriteImages(item, found, assets, prior, missing)
+			v[i] = s.rewriteImages(item, found, assets, prior)
 		}
 	case string:
 		const prefix = "/magazine-asset/"
@@ -401,16 +401,10 @@ func (s *Server) rewriteImages(value any, found map[string]string, assets map[st
 		found[v] = prior[v]
 		raw, err := s.fetch(v, 10*1024*1024)
 		if err != nil {
-			if found[v] == "" {
-				*missing = true
-			}
 			return found[v]
 		}
 		jpg, err := thumbnail(raw)
 		if err != nil {
-			if found[v] == "" {
-				*missing = true
-			}
 			return found[v]
 		}
 		sum := sha256.Sum256(jpg)

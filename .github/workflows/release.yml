@@ -37,7 +37,7 @@ jobs:
       matrix:
         include:
           - os: macos-latest
-            triple: aarch64-apple-darwin
+            triple: universal-apple-darwin
             goos: darwin
             goarch: arm64
             bundles: app,dmg
@@ -58,6 +58,9 @@ jobs:
         with:
           go-version: '1.24'
       - uses: dtolnay/rust-toolchain@stable
+      - name: Install macOS architecture targets
+        if: runner.os == 'macOS'
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf
@@ -71,17 +74,25 @@ jobs:
           TRIPLE: ${{ matrix.triple }}
         run: |
           mkdir -p desktop/binaries
-          suffix=""
-          if [ "$GOOS" = windows ]; then suffix=".exe"; fi
-          go build -o "desktop/binaries/locald-${TRIPLE}${suffix}" ./cmd/locald
+          if [ "$GOOS" = darwin ]; then
+            GOARCH=arm64 go build -o desktop/binaries/locald-aarch64-apple-darwin ./cmd/locald
+            GOARCH=amd64 go build -o desktop/binaries/locald-x86_64-apple-darwin ./cmd/locald
+            lipo -create desktop/binaries/locald-aarch64-apple-darwin desktop/binaries/locald-x86_64-apple-darwin -output desktop/binaries/locald-universal-apple-darwin
+          else
+            suffix=""
+            if [ "$GOOS" = windows ]; then suffix=".exe"; fi
+            go build -o "desktop/binaries/locald-${TRIPLE}${suffix}" ./cmd/locald
+          fi
       - name: Generate icons and bundles
         working-directory: desktop
         shell: bash
         run: |
           cargo tauri icon icons/cardmaster.svg --output icons/generated
-          cargo tauri build --bundles "${{ matrix.bundles }}"
+          cargo tauri build --target "${{ matrix.triple }}" --bundles "${{ matrix.bundles }}"
       - name: Collect bundles and checksums
         shell: bash
+        env:
+          BUNDLE_ROOT: desktop/target/${{ matrix.triple }}/release/bundle
         run: python .github/collect_artifacts.py
       - uses: actions/upload-artifact@v4
         with:
