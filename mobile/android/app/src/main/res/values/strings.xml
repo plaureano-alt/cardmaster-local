@@ -1,0 +1,12 @@
+<resources>
+    <string name="app_name">CardMaster Local</string>
+    <string name="channel_name">Local game service</string>
+    <string name="service_running">Local game service is running</string>
+    <string name="stop">Stop</string>
+    <string name="exit_title">Leave CardMaster?</string>
+    <string name="exit_message">The local game service will continue running.</string>
+    <string name="exit">Leave</string>
+    <string name="cancel">Cancel</string>
+    <string name="startup_error">Could not start the local game service.</string>
+    <string name="browser_error">No browser is available for this link.</string>
+</resources>
