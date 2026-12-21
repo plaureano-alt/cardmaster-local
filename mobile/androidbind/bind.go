@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
+	"net/http"
 	"strconv"
 	"sync"
 	"time"
@@ -47,18 +49,34 @@ func Port() int {
 	return server.Port()
 }
 
-// Healthy reports whether the server's loopback listener is reachable.
+// Healthy verifies that the retained server is responding on its loopback port.
 func Healthy() bool {
 	mu.Lock()
 	defer mu.Unlock()
 	if server == nil || server.Closed() || server.Port() <= 0 {
 		return false
 	}
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(server.Port())), 500*time.Millisecond)
-	if err == nil {
-		_ = conn.Close()
+	client := &http.Client{
+		Timeout:   3 * time.Second,
+		Transport: &http.Transport{DisableKeepAlives: true},
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
-	return err == nil
+	address := net.JoinHostPort("127.0.0.1", strconv.Itoa(server.Port()))
+	resp, err := client.Get("http://" + address + "/api/local/status")
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	var status struct {
+		LocalMode  bool   `json:"local_mode"`
+		Port       int    `json:"port"`
+		InstanceID string `json:"instance_id"`
+	}
+	return resp.StatusCode == http.StatusOK &&
+		json.NewDecoder(io.LimitReader(resp.Body, 65536)).Decode(&status) == nil &&
+		status.LocalMode && status.Port == server.Port() && status.InstanceID == server.InstanceID()
 }
 
 func LANURLsJSON() string {

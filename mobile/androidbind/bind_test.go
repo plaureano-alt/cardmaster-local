@@ -177,6 +177,76 @@ func TestHealthyDetectsUnexpectedListenerClose(t *testing.T) {
 	}
 }
 
+func TestHealthyRejectsUnexpectedListenerReplacement(t *testing.T) {
+	tests := []struct {
+		name       string
+		localMode  bool
+		wrongPort  bool
+		wrongID    bool
+		statusCode int
+		malformed  bool
+	}{
+		{name: "different instance", localMode: true, wrongID: true, statusCode: http.StatusOK},
+		{name: "not local mode", statusCode: http.StatusOK},
+		{name: "different port", localMode: true, wrongPort: true, statusCode: http.StatusOK},
+		{name: "non-OK status", localMode: true, statusCode: http.StatusServiceUnavailable},
+		{name: "malformed status", localMode: true, statusCode: http.StatusOK, malformed: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			original := startLocal
+			startLocal = func(cfg localengine.Config) (*localengine.Server, error) {
+				cfg.UpstreamOrigin = "http://127.0.0.1:1"
+				cfg.UpstreamWS = "ws://127.0.0.1:1/ws"
+				return localengine.Start(cfg)
+			}
+			t.Cleanup(func() {
+				_ = Stop()
+				startLocal = original
+			})
+			port, err := Start(t.TempDir(), true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			id := server.InstanceID()
+			if err := server.CloseListenerForTest(); err != nil {
+				t.Fatal(err)
+			}
+			if server.Closed() {
+				t.Fatal("listener failure unexpectedly marked server closed")
+			}
+			listener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+			if err != nil {
+				t.Fatal(err)
+			}
+			impostor := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/api/local/status" {
+					http.NotFound(w, r)
+					return
+				}
+				w.WriteHeader(tt.statusCode)
+				if tt.malformed {
+					_, _ = fmt.Fprint(w, "{")
+					return
+				}
+				responsePort, responseID := port, id
+				if tt.wrongPort {
+					responsePort = 0
+				}
+				if tt.wrongID {
+					responseID = "other"
+				}
+				_, _ = fmt.Fprintf(w, `{"local_mode":%t,"port":%d,"instance_id":%q}`, tt.localMode, responsePort, responseID)
+			})}
+			go func() { _ = impostor.Serve(listener) }()
+			defer impostor.Close()
+			if Healthy() {
+				t.Fatal("replacement listener reported healthy")
+			}
+		})
+	}
+}
+
 func TestStopRetriesAllDrainingServersAndClosesActive(t *testing.T) {
 	originalStart, originalClose := startLocal, closeLocal
 	startLocal = func(cfg localengine.Config) (*localengine.Server, error) {
