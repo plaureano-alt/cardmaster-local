@@ -1,0 +1,19 @@
+{
+  "name": "CardMaster",
+  "short_name": "CardMaster",
+  "description": "CardMaster v0 — King card tables",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#15181D",
+  "theme_color": "#15181D",
+  "icons": [
+    {
+      "src": "icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

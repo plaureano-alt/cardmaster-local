@@ -1,0 +1,42 @@
+{
+  "variant": "standard",
+  "cell": {
+    "width": 128,
+    "height": 179
+  },
+  "ranks": [
+    "A",
+    "2",
+    "3",
+    "4",
+    "5",
+    "6",
+    "7",
+    "8",
+    "9",
+    "10",
+    "J",
+    "Q",
+    "K"
+  ],
+  "suits": [
+    "clubs",
+    "diamonds",
+    "hearts",
+    "spades"
+  ],
+  "back": "back.png",
+  "back_key": "back_compass_sapphire",
+  "back_rect": {
+    "x": 6640,
+    "y": 6303,
+    "width": 532,
+    "height": 745
+  },
+  "sheets": {
+    "clubs": "clubs.png",
+    "diamonds": "diamonds.png",
+    "hearts": "hearts.png",
+    "spades": "spades.png"
+  }
+}
