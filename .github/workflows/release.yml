@@ -1,0 +1,75 @@
+name: Desktop release
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  verify:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+      - run: go test ./...
+      - run: python3 .github/verify_local.py
+
+  desktop-release:
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            triple: aarch64-apple-darwin
+            goos: darwin
+            goarch: arm64
+            bundles: app,dmg
+          - os: ubuntu-22.04
+            triple: x86_64-unknown-linux-gnu
+            goos: linux
+            goarch: amd64
+            bundles: appimage,deb
+          - os: windows-latest
+            triple: x86_64-pc-windows-msvc
+            goos: windows
+            goarch: amd64
+            bundles: msi,nsis
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+      - name: Install Tauri CLI
+        run: cargo install tauri-cli --version 2.12.6 --locked
+      - name: Build sidecar
+        shell: bash
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          TRIPLE: ${{ matrix.triple }}
+        run: |
+          mkdir -p desktop/binaries
+          suffix=""
+          if [ "$GOOS" = windows ]; then suffix=".exe"; fi
+          go build -o "desktop/binaries/locald-${TRIPLE}${suffix}" ./cmd/locald
+      - name: Generate icons and bundles
+        working-directory: desktop
+        shell: bash
+        run: |
+          cargo tauri icon icons/cardmaster.svg --output icons/generated
+          cargo tauri build --bundles "${{ matrix.bundles }}"
+      - name: Collect bundles and checksums
+        shell: bash
+        run: python .github/collect_artifacts.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cardmaster-local-${{ matrix.triple }}
+          path: release-artifacts/
+          if-no-files-found: error
