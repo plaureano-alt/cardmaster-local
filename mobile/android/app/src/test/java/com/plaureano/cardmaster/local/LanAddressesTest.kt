@@ -21,10 +21,72 @@ class LanAddressesTest {
     }
 
     @Test fun cellularIsNeverAllowedEvenWithAnotherTransport() {
-        assertTrue(LanAddresses.isAllowedTransport(wifi = true, ethernet = false, bluetooth = false, cellular = false))
-        assertTrue(LanAddresses.isAllowedTransport(wifi = false, ethernet = true, bluetooth = false, cellular = false))
-        assertTrue(LanAddresses.isAllowedTransport(wifi = false, ethernet = false, bluetooth = true, cellular = false))
-        assertFalse(LanAddresses.isAllowedTransport(wifi = true, ethernet = false, bluetooth = false, cellular = true))
-        assertFalse(LanAddresses.isAllowedTransport(wifi = false, ethernet = false, bluetooth = false, cellular = false))
+        assertTrue(LanAddresses.isAllowedTransport(wifi = true, ethernet = false, bluetooth = false, cellular = false, vpn = false))
+        assertTrue(LanAddresses.isAllowedTransport(wifi = false, ethernet = true, bluetooth = false, cellular = false, vpn = false))
+        assertTrue(LanAddresses.isAllowedTransport(wifi = false, ethernet = false, bluetooth = true, cellular = false, vpn = false))
+        assertFalse(LanAddresses.isAllowedTransport(wifi = true, ethernet = false, bluetooth = false, cellular = true, vpn = false))
+        assertFalse(LanAddresses.isAllowedTransport(wifi = false, ethernet = false, bluetooth = false, cellular = false, vpn = false))
+    }
+
+    @Test fun vpnIsRejectedEvenWhenWifiOrEthernetIsAlsoReported() {
+        assertFalse(LanAddresses.isAllowedTransport(wifi = true, ethernet = false, bluetooth = false, cellular = false, vpn = true))
+        assertFalse(LanAddresses.isAllowedTransport(wifi = false, ethernet = true, bluetooth = false, cellular = false, vpn = true))
+    }
+
+    @Test fun vpnCapabilityChangeRemovesAndRestoresNetworkAddresses() {
+        val tracker = LanNetworkTracker()
+        tracker.finishSeed()
+        tracker.onLinkPropertiesChanged(7L, listOf("192.168.1.7"))
+        tracker.onCapabilitiesChanged(7L, LanAddresses.isAllowedTransport(true, false, false, false, false))
+        assertEquals("192.168.1.7", tracker.csv())
+        tracker.onCapabilitiesChanged(7L, LanAddresses.isAllowedTransport(true, false, false, false, true))
+        assertEquals("", tracker.csv())
+        tracker.onCapabilitiesChanged(7L, LanAddresses.isAllowedTransport(true, false, false, false, false))
+        assertEquals("192.168.1.7", tracker.csv())
+    }
+
+    @Test fun callbacksCombineNetworksAndRespectLossAndCapabilityChanges() {
+        val tracker = LanNetworkTracker()
+        tracker.finishSeed()
+        tracker.onLinkPropertiesChanged(1L, listOf("192.168.1.42", "127.0.0.1"))
+        assertEquals("", tracker.csv())
+        tracker.onCapabilitiesChanged(1L, true)
+        assertEquals("192.168.1.42", tracker.csv())
+        tracker.onCapabilitiesChanged(2L, true)
+        tracker.onLinkPropertiesChanged(2L, listOf("10.0.2.15", "192.168.1.42"))
+        assertEquals("10.0.2.15,192.168.1.42", tracker.csv())
+        tracker.onCapabilitiesChanged(1L, false)
+        tracker.onLinkPropertiesChanged(2L, listOf("10.0.2.16"))
+        assertEquals("10.0.2.16", tracker.csv())
+        tracker.onCapabilitiesChanged(1L, true)
+        tracker.onLost(2L)
+        assertEquals("192.168.1.42", tracker.csv())
+        tracker.onLost(1L)
+        assertEquals("", tracker.csv())
+        tracker.onCapabilitiesChanged(1L, true)
+        tracker.onLinkPropertiesChanged(1L, listOf("192.168.1.50"))
+        assertEquals("192.168.1.50", tracker.csv())
+    }
+
+    @Test fun seedNeverOverwritesCallbackFieldsOrResurrectsLostNetworks() {
+        val tracker = LanNetworkTracker()
+        tracker.onCapabilitiesChanged(1L, false)
+        tracker.onLinkPropertiesChanged(2L, listOf("10.0.2.99"))
+        tracker.onLost(3L)
+        tracker.seed(1L, true, listOf("192.168.1.1"))
+        tracker.seed(2L, true, listOf("10.0.2.1"))
+        tracker.seed(3L, true, listOf("192.168.1.3"))
+        tracker.seed(4L, true, listOf("192.168.1.4"))
+        tracker.onLost(5L)
+        tracker.onCapabilitiesChanged(5L, true)
+        tracker.onLinkPropertiesChanged(5L, listOf("192.168.1.5"))
+        tracker.seed(5L, false, listOf("192.168.1.55"))
+        assertEquals("10.0.2.99,192.168.1.4,192.168.1.5", tracker.csv())
+        tracker.finishSeed()
+        tracker.seed(4L, true, listOf("192.168.1.99"))
+        tracker.onCapabilitiesChanged(1L, true)
+        assertEquals("10.0.2.99,192.168.1.1,192.168.1.4,192.168.1.5", tracker.csv())
+        tracker.onLost(4L)
+        assertEquals("10.0.2.99,192.168.1.1,192.168.1.5", tracker.csv())
     }
 }

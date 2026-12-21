@@ -58,11 +58,21 @@ class LocalEngineService : Service() {
     @Volatile private var destroyed = false
     private lateinit var connectivity: ConnectivityManager
     private var networkCallbackRegistered = false
+    private val lanNetworks = LanNetworkTracker()
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) = queueLanSync()
-        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) = queueLanSync()
-        override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) = queueLanSync()
-        override fun onLost(network: Network) = queueLanSync(network)
+        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+            lanNetworks.onLinkPropertiesChanged(network.networkHandle, addressesFrom(linkProperties))
+            queueLanSync()
+        }
+        override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+            lanNetworks.onCapabilitiesChanged(network.networkHandle, allowed(capabilities))
+            queueLanSync()
+        }
+        override fun onLost(network: Network) {
+            lanNetworks.onLost(network.networkHandle)
+            queueLanSync()
+        }
     }
     private val lifecycle = EngineLifecycle(
         object : EngineBackend {
@@ -85,20 +95,32 @@ class LocalEngineService : Service() {
         promote()
         connectivity = getSystemService(ConnectivityManager::class.java)
         val request = NetworkRequest.Builder()
+            .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
             .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
             .addTransportType(NetworkCapabilities.TRANSPORT_BLUETOOTH)
             .build()
         connectivity.registerNetworkCallback(request, networkCallback)
         networkCallbackRegistered = true
+        try {
+            connectivity.allNetworks.forEach { network ->
+                val caps = connectivity.getNetworkCapabilities(network)
+                val properties = connectivity.getLinkProperties(network)
+                lanNetworks.seed(network.networkHandle, caps != null && allowed(caps), addressesFrom(properties))
+            }
+        } catch (failure: Exception) {
+            Log.e("LocalEngineService", "Initial LAN address discovery failed", failure)
+        } finally {
+            lanNetworks.finishSeed()
+        }
         queueLanSync()
     }
 
-    private fun queueLanSync(excluded: Network? = null) {
+    private fun queueLanSync() {
         executor.execute {
             if (!destroyed) {
                 try {
-                    syncLanAddresses(excluded)
+                    syncLanAddresses()
                 } catch (failure: Exception) {
                     Log.e("LocalEngineService", "LAN address update failed", failure)
                 }
@@ -106,23 +128,18 @@ class LocalEngineService : Service() {
         }
     }
 
-    private fun syncLanAddresses(excluded: Network? = null) {
-        val addresses = connectivity.allNetworks.asSequence()
-            .filter { it != excluded }
-            .filter { network ->
-                val caps = connectivity.getNetworkCapabilities(network) ?: return@filter false
-                LanAddresses.isAllowedTransport(
-                    caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI),
-                    caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET),
-                    caps.hasTransport(NetworkCapabilities.TRANSPORT_BLUETOOTH),
-                    caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
-                )
-            }
-            .flatMap { connectivity.getLinkProperties(it)?.linkAddresses.orEmpty().asSequence() }
-            .map { it.address }
-            .toList()
-        Androidbind.updateLANAddresses(LanAddresses.formatCsv(LanAddresses.filterIpv4Addresses(addresses)))
-    }
+    private fun allowed(caps: NetworkCapabilities): Boolean = LanAddresses.isAllowedTransport(
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI),
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET),
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_BLUETOOTH),
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR),
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+    )
+
+    private fun addressesFrom(properties: LinkProperties?): List<String> =
+        LanAddresses.filterIpv4Addresses(properties?.linkAddresses.orEmpty().map { it.address })
+
+    private fun syncLanAddresses() = Androidbind.updateLANAddresses(lanNetworks.csv())
 
     private fun promote() {
         val notification = notification()

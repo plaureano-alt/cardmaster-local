@@ -4,8 +4,9 @@ import java.net.Inet4Address
 import java.net.InetAddress
 
 internal object LanAddresses {
-    fun isAllowedTransport(wifi: Boolean, ethernet: Boolean, bluetooth: Boolean, cellular: Boolean): Boolean =
-        !cellular && (wifi || ethernet || bluetooth)
+    fun isAllowedTransport(
+        wifi: Boolean, ethernet: Boolean, bluetooth: Boolean, cellular: Boolean, vpn: Boolean
+    ): Boolean = !cellular && !vpn && (wifi || ethernet || bluetooth)
 
     fun filterIpv4Addresses(addresses: Iterable<InetAddress>): List<String> =
         addresses.filterIsInstance<Inet4Address>()
@@ -27,4 +28,50 @@ internal object LanAddresses {
     }
 
     fun formatCsv(addresses: Iterable<String>): String = parseCsv(addresses.joinToString(",")).joinToString(",")
+}
+
+/** Tracks callback data independently from the potentially stale initial network snapshot. */
+internal class LanNetworkTracker {
+    private data class State(
+        var allowed: Boolean = false,
+        var addresses: List<String> = emptyList(),
+        var capabilitiesUpdated: Boolean = false,
+        var addressesUpdated: Boolean = false
+    )
+
+    private val networks = mutableMapOf<Long, State>()
+    private val lostDuringSeed = mutableSetOf<Long>()
+    private var seeding = true
+
+    @Synchronized fun onCapabilitiesChanged(id: Long, allowed: Boolean) {
+        val state = networks.getOrPut(id) { State() }
+        state.allowed = allowed
+        state.capabilitiesUpdated = true
+    }
+
+    @Synchronized fun onLinkPropertiesChanged(id: Long, addresses: List<String>) {
+        val state = networks.getOrPut(id) { State() }
+        state.addresses = addresses.toList()
+        state.addressesUpdated = true
+    }
+
+    @Synchronized fun onLost(id: Long) {
+        networks.remove(id)
+        if (seeding) lostDuringSeed.add(id)
+    }
+
+    @Synchronized fun seed(id: Long, allowed: Boolean, addresses: List<String>) {
+        if (!seeding || id in lostDuringSeed) return
+        val state = networks.getOrPut(id) { State() }
+        if (!state.capabilitiesUpdated) state.allowed = allowed
+        if (!state.addressesUpdated) state.addresses = addresses.toList()
+    }
+
+    @Synchronized fun finishSeed() {
+        seeding = false
+        lostDuringSeed.clear()
+    }
+
+    @Synchronized fun csv(): String =
+        LanAddresses.formatCsv(networks.values.filter { it.allowed }.flatMap { it.addresses })
 }
