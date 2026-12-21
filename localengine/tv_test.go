@@ -871,14 +871,13 @@ func TestIllegalHumanActionKeepsRejectionReason(t *testing.T) {
 	}
 }
 
-func TestHumanActionKeepsTypedDriverErrors(t *testing.T) {
+func TestHumanActionReportsTypedBotFailures(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		err  error
-		code string
 	}{
-		{"live", live.NewError(protocol.ErrCodeIllegal, live.WhyBadMove), protocol.ErrCodeIllegal},
-		{"lobby", &hub.LobbyError{Code: protocol.ErrCodeRoomFull}, protocol.ErrCodeRoomFull},
+		{"live", live.NewError(protocol.ErrCodeIllegal, live.WhyBadMove)},
+		{"lobby", &hub.LobbyError{Code: protocol.ErrCodeRoomFull}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			bots := &gatedBotProvider{
@@ -890,10 +889,106 @@ func TestHumanActionKeepsTypedDriverErrors(t *testing.T) {
 			play := firstLegalPlay(t, sess, 0)
 			sendTest(t, phone, fmt.Sprintf(`{"v":0,"t":"action","move":{"play":%q}}`, play))
 			frame := readDriverError(t, phone)
-			if frame["code"] != tc.code || frame["why"] == "bot_driver_failed" {
-				t.Fatalf("unexpected typed error: %v", frame)
+			if frame["code"] != protocol.ErrCodeIllegal || frame["why"] != "bot_driver_failed" {
+				t.Fatalf("unexpected bot failure: %v", frame)
 			}
 		})
+	}
+}
+
+func TestHumanActionBotFailureReachesBothHumansAndTV(t *testing.T) {
+	s := startTestServer(t, Config{})
+	code := createTVRoom(t, s, "king")
+	sess := s.session(code)
+	phones := []*ws.Client{dialTest(t, s), dialTest(t, s)}
+	for _, phone := range phones {
+		sendTest(t, phone, fmt.Sprintf(`{"v":0,"t":"join","code":%q}`, code))
+		readUntil(t, phone, "seat_assigned")
+	}
+	tv := dialTest(t, s)
+	initialObserverFrames(t, tv, code)
+	bots := &gatedBotProvider{entered: make(chan struct{}), release: make(chan struct{}), failFirst: true}
+	close(bots.release)
+	room := sess.Room()
+	room.LockLobby()
+	sess.UseBotProvider(bots)
+	sess.UseBotTiers([]string{"h0", "h0", "h0", "h0"})
+	err := room.StartTableWithoutHost(true)
+	if err == nil {
+		err = sess.BeginAt(3)
+	}
+	room.UnlockLobby()
+	if err != nil {
+		t.Fatal(err)
+	}
+	play := firstLegalPlay(t, sess, 0)
+	sendTest(t, phones[0], fmt.Sprintf(`{"v":0,"t":"action","move":{"play":%q}}`, play))
+	readUntil(t, phones[1], "trick_played")
+	play = firstLegalPlay(t, sess, 1)
+	sendTest(t, phones[1], fmt.Sprintf(`{"v":0,"t":"action","move":{"play":%q}}`, play))
+	for i, client := range []*ws.Client{phones[1], phones[0], tv} {
+		frame := readDriverError(t, client)
+		if frame["code"] != protocol.ErrCodeIllegal || frame["why"] != "bot_driver_failed" {
+			t.Fatalf("client %d got unexpected error: %v", i, frame)
+		}
+	}
+	if bots.calls.Load() != 1 {
+		t.Fatalf("expected one failed bot decision, got %d", bots.calls.Load())
+	}
+}
+
+func TestRematchBotFailureReachesBothHumansAndTV(t *testing.T) {
+	s := startTestServer(t, Config{})
+	code := createTVRoom(t, s, "king")
+	sess := s.session(code)
+	sess.UseBotTiers([]string{"h0", "h0", "h0", "h0"})
+	if err := sess.BeginAt(0); err != nil {
+		t.Fatal(err)
+	}
+	for hand := 0; hand < protocol.HandsPerGame; hand++ {
+		if err := sess.Drive(); err != nil {
+			t.Fatalf("drive hand %d: %v", hand, err)
+		}
+		if hand+1 < protocol.HandsPerGame {
+			if err := sess.PlayNextHand(); err != nil {
+				t.Fatalf("advance hand %d: %v", hand, err)
+			}
+		}
+	}
+	if !sess.GameEnded() {
+		t.Fatal("game did not reach the rematch poll")
+	}
+	phones := []*ws.Client{dialTest(t, s), dialTest(t, s)}
+	for seat, phone := range phones {
+		sendTest(t, phone, fmt.Sprintf(`{"v":0,"t":"join","code":%q}`, code))
+		readUntil(t, phone, "seat_assigned")
+		if err := sess.ReplayEndgame(seat); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if pending := sess.RematchPending(); len(pending) != 2 {
+		t.Fatalf("expected both humans in rematch poll: %v", pending)
+	}
+	tv := dialTest(t, s)
+	initialObserverFrames(t, tv, code)
+	bots := &gatedBotProvider{entered: make(chan struct{}), release: make(chan struct{}), failFirst: true}
+	close(bots.release)
+	sess.UseBotProvider(bots)
+	sendTest(t, phones[0], `{"v":0,"t":"rematch_answer","accept":true}`)
+	sendTest(t, phones[0], `{"v":0,"t":"room_list"}`)
+	readUntil(t, phones[0], "rooms")
+	if pending := sess.RematchPending(); len(pending) != 1 || pending[0] != 1 {
+		t.Fatalf("first rematch answer not accepted: %v", pending)
+	}
+	sendTest(t, phones[1], `{"v":0,"t":"rematch_answer","accept":true}`)
+	for i, client := range []*ws.Client{phones[1], phones[0], tv} {
+		frame := readDriverError(t, client)
+		if frame["code"] != protocol.ErrCodeIllegal || frame["why"] != "bot_driver_failed" {
+			t.Fatalf("client %d got unexpected error: %v", i, frame)
+		}
+	}
+	if sess.GameEnded() || sess.HandIndex() != 0 || bots.calls.Load() != 1 {
+		t.Fatalf("rematch was not started before bot failure: ended=%v hand=%d calls=%d", sess.GameEnded(), sess.HandIndex(), bots.calls.Load())
 	}
 }
 

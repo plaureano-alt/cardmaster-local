@@ -559,10 +559,8 @@ func (s *Server) dispatchBound(c *connection, msg any) {
 		return
 	}
 	if err != nil {
-		var liveErr *live.Error
-		var lobbyErr *hub.LobbyError
-		if driverFailed && !errors.As(err, &liveErr) && !errors.As(err, &lobbyErr) {
-			send(c.conn, botDriverError())
+		if driverFailed {
+			s.broadcastBotDriverError(sess)
 			return
 		}
 		failErr(c.conn, err)
@@ -629,19 +627,23 @@ func (s *Server) driveSync(sess *live.Session) error {
 
 func (s *Server) driveAsync(sess *live.Session) {
 	if err := s.driveSync(sess); err != nil && s.ctx.Err() == nil && s.session(sess.Room().Code) == sess {
-		msg := botDriverError()
-		_ = sess.Room().Broadcast(msg)
-		s.mu.Lock()
-		var watchers []*ws.Conn
-		for conn, state := range s.sockets {
-			if state.watching == sess {
-				watchers = append(watchers, conn)
-			}
+		s.broadcastBotDriverError(sess)
+	}
+}
+
+func (s *Server) broadcastBotDriverError(sess *live.Session) {
+	msg := botDriverError()
+	_ = sess.Room().Broadcast(msg)
+	s.mu.Lock()
+	var watchers []*ws.Conn
+	for conn, state := range s.sockets {
+		if state.watching == sess {
+			watchers = append(watchers, conn)
 		}
-		s.mu.Unlock()
-		for _, conn := range watchers {
-			send(conn, msg)
-		}
+	}
+	s.mu.Unlock()
+	for _, conn := range watchers {
+		send(conn, msg)
 	}
 }
 
