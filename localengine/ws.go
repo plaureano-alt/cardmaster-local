@@ -20,7 +20,7 @@ type connection struct {
 	conn        *ws.Conn
 	room        *hub.Room
 	seat        *hub.Seat
-	watching    *live.Session
+	watching    *live.Session // writes and cross-goroutine reads hold Server.mu
 	taken       bool
 	boards      [3]atomic.Bool
 	boardWrites [3]sync.Mutex
@@ -38,15 +38,15 @@ func (s *Server) serveWS(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
+	state := &connection{conn: c}
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
 		_ = c.Close()
 		return
 	}
-	s.sockets[c] = true
+	s.sockets[c] = state
 	s.mu.Unlock()
-	state := &connection{conn: c}
 	done := make(chan struct{})
 	defer func() {
 		close(done)
@@ -453,8 +453,10 @@ func (s *Server) observe(c *connection, room *hub.Room) {
 	_ = room.PublishRoom(func(info protocol.Room) error {
 		info.Names = sess.Names()
 		send(c.conn, info)
-		sess.AddObserver(c.conn)
+		s.mu.Lock()
 		c.watching = sess
+		s.mu.Unlock()
+		sess.AddObserver(c.conn)
 		return nil
 	})
 }
@@ -471,6 +473,7 @@ func (s *Server) dispatchBound(c *connection, msg any) {
 	}
 	seat := c.seat.Index
 	var err error
+	var driverFailed bool
 	switch m := msg.(type) {
 	case *protocol.Emote:
 		_, err = c.room.SendEmote(c.seat, m.Emote, time.Now())
@@ -512,6 +515,7 @@ func (s *Server) dispatchBound(c *connection, msg any) {
 			applied, err = sess.ApplyAction(seat, m.Move)
 			if err == nil && applied {
 				err = s.drivePassErr(sess)
+				driverFailed = err != nil
 			}
 		}
 		driveMu.Unlock()
@@ -530,12 +534,24 @@ func (s *Server) dispatchBound(c *connection, msg any) {
 	case *protocol.ReqScoresheet:
 		err = sess.SendScoresheet()
 	case *protocol.RematchAnswer:
-		err = sess.HandleRematch(seat, m.Accept)
-		if err == nil && sess.GameClosed() {
-			s.retireRoomLocked(c.room)
-		} else if err == nil {
-			s.launch(func() { s.driveAsync(sess) })
+		driveMu := s.driveMutex(sess)
+		if driveMu == nil {
+			err = hub.ErrNoRoom
+			break
 		}
+		driveMu.Lock()
+		if s.ctx.Err() != nil || s.session(c.room.Code) != sess {
+			err = hub.ErrNoRoom
+		} else {
+			err = sess.HandleRematch(seat, m.Accept)
+			if err == nil && sess.GameClosed() {
+				s.retireRoomLocked(c.room)
+			} else if err == nil {
+				err = s.drivePassErr(sess)
+				driverFailed = err != nil
+			}
+		}
+		driveMu.Unlock()
 	case *protocol.PresentationDone:
 		sess.AcknowledgePresentation(m.Turn)
 	default:
@@ -543,6 +559,12 @@ func (s *Server) dispatchBound(c *connection, msg any) {
 		return
 	}
 	if err != nil {
+		var liveErr *live.Error
+		var lobbyErr *hub.LobbyError
+		if driverFailed && !errors.As(err, &liveErr) && !errors.As(err, &lobbyErr) {
+			send(c.conn, botDriverError())
+			return
+		}
 		failErr(c.conn, err)
 	}
 }
@@ -607,10 +629,24 @@ func (s *Server) driveSync(sess *live.Session) error {
 
 func (s *Server) driveAsync(sess *live.Session) {
 	if err := s.driveSync(sess); err != nil && s.ctx.Err() == nil && s.session(sess.Room().Code) == sess {
-		// The protocol package has no internal-error constant; this wire code
-		// is kept local until the shared protocol gains one.
-		_ = sess.Room().Broadcast(protocol.Error{Code: "internal", Why: "bot_driver_failed"})
+		msg := botDriverError()
+		_ = sess.Room().Broadcast(msg)
+		s.mu.Lock()
+		var watchers []*ws.Conn
+		for conn, state := range s.sockets {
+			if state.watching == sess {
+				watchers = append(watchers, conn)
+			}
+		}
+		s.mu.Unlock()
+		for _, conn := range watchers {
+			send(conn, msg)
+		}
 	}
+}
+
+func botDriverError() protocol.Error {
+	return protocol.Error{Code: protocol.ErrCodeIllegal, Why: "bot_driver_failed"}
 }
 
 func (s *Server) drivePassErr(sess *live.Session) error {

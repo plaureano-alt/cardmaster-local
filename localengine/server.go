@@ -56,7 +56,7 @@ type Server struct {
 	sessions          map[string]*live.Session
 	tvRooms           map[string]bool
 	drivers           map[*live.Session]*sync.Mutex
-	sockets           map[*ws.Conn]bool
+	sockets           map[*ws.Conn]*connection
 	cacheMu           sync.RWMutex
 	cache             cacheData
 	refresh           sync.Mutex
@@ -134,7 +134,7 @@ func startWithLANIPs(cfg Config, lanIPsFn func() ([]string, error)) (*Server, er
 		cfg.LANPollInterval = 3 * time.Second
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &Server{cfg: cfg, listener: listener, ctx: ctx, cancel: cancel, hub: hub.NewHub(), sessions: map[string]*live.Session{}, tvRooms: map[string]bool{}, sockets: map[*ws.Conn]bool{}, instanceID: hex.EncodeToString(identity[:])}
+	s := &Server{cfg: cfg, listener: listener, ctx: ctx, cancel: cancel, hub: hub.NewHub(), sessions: map[string]*live.Session{}, tvRooms: map[string]bool{}, sockets: map[*ws.Conn]*connection{}, instanceID: hex.EncodeToString(identity[:])}
 	s.hub.SetListener(s)
 	if err := s.loadCache(); err != nil {
 		cancel()
@@ -265,11 +265,11 @@ func (s *Server) Close(ctx context.Context) error {
 	for _, ln := range listeners {
 		_ = ln.Close()
 	}
-	for _, code := range s.hub.Codes() {
-		s.retireRoom(code)
-	}
 	done := make(chan struct{})
 	go func() {
+		for _, code := range s.hub.Codes() {
+			s.retireRoom(code)
+		}
 		s.bg.Wait()
 		close(done)
 	}()

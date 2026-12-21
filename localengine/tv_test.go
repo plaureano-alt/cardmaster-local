@@ -3,7 +3,9 @@ package localengine
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand"
 	"net"
@@ -28,6 +30,7 @@ type gatedBotProvider struct {
 	release   chan struct{}
 	calls     atomic.Int32
 	failFirst bool
+	failure   error
 }
 
 type gatedBot struct {
@@ -47,6 +50,9 @@ func (b *gatedBot) Decide(view, legal any) (map[string]any, error) {
 	if b.provider.calls.Add(1) == 1 {
 		close(b.provider.entered)
 		<-b.provider.release
+		if b.provider.failure != nil {
+			return nil, b.provider.failure
+		}
 		if b.provider.failFirst {
 			return nil, fmt.Errorf("synthetic first bot failure")
 		}
@@ -81,6 +87,37 @@ type heldTurnObserver struct {
 	entered chan struct{}
 	release chan struct{}
 	once    sync.Once
+}
+
+type heldRematchObserver struct {
+	entered chan struct{}
+	release chan struct{}
+	mu      sync.Mutex
+	kinds   []string
+}
+
+func (w *heldRematchObserver) WriteText(raw []byte) error {
+	var frame struct {
+		Type string `json:"t"`
+	}
+	if err := json.Unmarshal(raw, &frame); err != nil {
+		return err
+	}
+	if frame.Type != protocol.TState && frame.Type != protocol.THandStarted {
+		return nil
+	}
+	if frame.Type == protocol.TState {
+		select {
+		case <-w.entered:
+		default:
+			close(w.entered)
+			<-w.release
+		}
+	}
+	w.mu.Lock()
+	w.kinds = append(w.kinds, frame.Type)
+	w.mu.Unlock()
+	return nil
 }
 
 func (w *heldTurnObserver) WriteText(raw []byte) error {
@@ -803,7 +840,7 @@ func TestHumanActionReceivesBotFailure(t *testing.T) {
 	play := firstLegalPlay(t, sess, 0)
 	sendTest(t, phone, fmt.Sprintf(`{"v":0,"t":"action","move":{"play":%q}}`, play))
 	frame := readDriverError(t, phone)
-	if frame["code"] != protocol.ErrCodeIllegal {
+	if frame["code"] != protocol.ErrCodeIllegal || frame["why"] != "bot_driver_failed" {
 		t.Fatalf("unexpected error frame: %v", frame)
 	}
 	if bots.calls.Load() != 1 {
@@ -820,18 +857,122 @@ func TestHumanActionReceivesBotFailure(t *testing.T) {
 	}
 }
 
+func TestIllegalHumanActionKeepsRejectionReason(t *testing.T) {
+	bots := &gatedBotProvider{entered: make(chan struct{}), release: make(chan struct{})}
+	close(bots.release)
+	_, _, phone := startHumanBotFixture(t, 3, bots)
+	sendTest(t, phone, `{"v":0,"t":"action","move":{}}`)
+	frame := readDriverError(t, phone)
+	if frame["code"] != protocol.ErrCodeIllegal || frame["why"] != live.WhyBadMove {
+		t.Fatalf("unexpected rejection: %v", frame)
+	}
+	if bots.calls.Load() != 0 {
+		t.Fatal("rejected human move drove a bot")
+	}
+}
+
+func TestHumanActionKeepsTypedDriverErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		code string
+	}{
+		{"live", live.NewError(protocol.ErrCodeIllegal, live.WhyBadMove), protocol.ErrCodeIllegal},
+		{"lobby", &hub.LobbyError{Code: protocol.ErrCodeRoomFull}, protocol.ErrCodeRoomFull},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bots := &gatedBotProvider{
+				entered: make(chan struct{}), release: make(chan struct{}),
+				failure: fmt.Errorf("wrapped: %w", tc.err),
+			}
+			close(bots.release)
+			_, sess, phone := startHumanBotFixture(t, 3, bots)
+			play := firstLegalPlay(t, sess, 0)
+			sendTest(t, phone, fmt.Sprintf(`{"v":0,"t":"action","move":{"play":%q}}`, play))
+			frame := readDriverError(t, phone)
+			if frame["code"] != tc.code || frame["why"] == "bot_driver_failed" {
+				t.Fatalf("unexpected typed error: %v", frame)
+			}
+		})
+	}
+}
+
 func TestAsyncBotFailureIsBroadcast(t *testing.T) {
 	bots := &gatedBotProvider{entered: make(chan struct{}), release: make(chan struct{}), failFirst: true}
 	close(bots.release)
 	s, sess, phone := startHumanBotFixture(t, 0, bots)
+	tv := dialTest(t, s)
+	initialObserverFrames(t, tv, sess.Room().Code)
 	s.launch(func() { s.driveAsync(sess) })
-	frame := readDriverError(t, phone)
-	if frame["code"] != "internal" || frame["why"] == nil || frame["why"] == "" {
-		t.Fatalf("unexpected async error frame: %v", frame)
+	for _, client := range []*ws.Client{phone, tv} {
+		frame := readDriverError(t, client)
+		if frame["code"] != protocol.ErrCodeIllegal || frame["why"] != "bot_driver_failed" {
+			t.Fatalf("unexpected async error frame: %v", frame)
+		}
 	}
 	if bots.calls.Load() != 1 {
 		t.Fatalf("expected one failed bot decision, got %d", bots.calls.Load())
 	}
+}
+
+func TestAsyncBotFailureReachesAllBotTVObserver(t *testing.T) {
+	s := startTestServer(t, Config{})
+	code := createTVRoom(t, s, "king")
+	watchers := []*ws.Client{dialTest(t, s), dialTest(t, s)}
+	for _, tv := range watchers {
+		initialObserverFrames(t, tv, code)
+	}
+	sess := s.session(code)
+	bots := &gatedBotProvider{entered: make(chan struct{}), release: make(chan struct{}), failFirst: true}
+	close(bots.release)
+	sess.UseBotProvider(bots)
+	room := sess.Room()
+	room.LockLobby()
+	err := room.StartTableWithoutHost(true)
+	if err == nil {
+		err = sess.BeginAt(0)
+	}
+	room.UnlockLobby()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.launch(func() { s.driveAsync(sess) })
+	for _, tv := range watchers {
+		frame := readDriverError(t, tv)
+		if frame["code"] != protocol.ErrCodeIllegal || frame["why"] != "bot_driver_failed" {
+			t.Fatalf("unexpected observer error frame: %v", frame)
+		}
+	}
+}
+
+func TestCloseDeadlineWhileHumanActionDriverStalls(t *testing.T) {
+	bots := &gatedBotProvider{entered: make(chan struct{}), release: make(chan struct{})}
+	release := sync.OnceFunc(func() { close(bots.release) })
+	defer release()
+	s, sess, phone := startHumanBotFixture(t, 3, bots)
+	play := firstLegalPlay(t, sess, 0)
+	sendTest(t, phone, fmt.Sprintf(`{"v":0,"t":"action","move":{"play":%q}}`, play))
+	select {
+	case <-bots.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("bot did not enter its decision")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	result := make(chan error, 1)
+	go func() { result <- s.Close(ctx) }()
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.DeadlineExceeded) || time.Since(started) >= 300*time.Millisecond {
+			t.Fatalf("Close returned %v after %v", err, time.Since(started))
+		}
+	case <-time.After(300 * time.Millisecond):
+		release()
+		<-result
+		t.Fatal("Close did not honor its deadline while the bot held the lobby")
+	}
+	release()
 }
 
 func TestHumanActionWaitsForPriorBotSnapshot(t *testing.T) {
@@ -885,6 +1026,134 @@ func TestHumanActionWaitsForPriorBotSnapshot(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("human action did not run after snapshot completed")
+	}
+}
+
+func TestConcurrentRematchAnswersWaitForObserverSnapshot(t *testing.T) {
+	s := startTestServer(t, Config{})
+	room, err := s.hub.Create("king")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess := live.NewWithSource(room, rand.NewSource(1))
+	sess.DelegateRescueDrive()
+	sess.EnableObserverState()
+	sess.UseBotTiers([]string{"h0", "h0", "h0", "h0"})
+	s.mu.Lock()
+	s.sessions[room.Code] = sess
+	s.mu.Unlock()
+	if err := sess.BeginAt(0); err != nil {
+		t.Fatal(err)
+	}
+	for hand := 0; hand < protocol.HandsPerGame; hand++ {
+		if err := sess.Drive(); err != nil {
+			t.Fatalf("drive hand %d: %v", hand, err)
+		}
+		if hand+1 < protocol.HandsPerGame {
+			if err := sess.PlayNextHand(); err != nil {
+				t.Fatalf("advance hand %d: %v", hand, err)
+			}
+		}
+	}
+	if !sess.GameEnded() {
+		t.Fatal("game did not reach the rematch poll")
+	}
+	phones := []*ws.Client{dialTest(t, s), dialTest(t, s)}
+	for seat, phone := range phones {
+		sendTest(t, phone, fmt.Sprintf(`{"v":0,"t":"join","code":%q}`, room.Code))
+		readUntil(t, phone, "seat_assigned")
+		if err := sess.ReplayEndgame(seat); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(sess.RematchPending()) != 2 {
+		t.Fatalf("expected both humans in rematch poll: %v", sess.RematchPending())
+	}
+	watcher := &heldRematchObserver{entered: make(chan struct{}), release: make(chan struct{})}
+	release := sync.OnceFunc(func() { close(watcher.release) })
+	defer release()
+	driveMu := s.driveMutex(sess)
+	snapshotDone := make(chan struct{})
+	go func() {
+		driveMu.Lock()
+		defer driveMu.Unlock()
+		defer close(snapshotDone)
+		sess.AddObserver(watcher)
+	}()
+	select {
+	case <-watcher.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("observer snapshot was not captured")
+	}
+	newHand := make(chan error, 1)
+	go func() {
+		for {
+			_, raw, err := phones[0].ReadMessage()
+			if err != nil {
+				newHand <- err
+				return
+			}
+			var frame struct {
+				Type string `json:"t"`
+			}
+			if err := json.Unmarshal(raw, &frame); err != nil {
+				newHand <- err
+				return
+			}
+			if frame.Type == protocol.THandStarted {
+				newHand <- nil
+				return
+			}
+		}
+	}()
+	var sent sync.WaitGroup
+	for _, phone := range phones {
+		sent.Add(1)
+		go func(phone *ws.Client) {
+			defer sent.Done()
+			if err := phone.WriteText([]byte(`{"v":0,"t":"rematch_answer","accept":true}`)); err != nil {
+				t.Errorf("send rematch: %v", err)
+			}
+		}(phone)
+	}
+	sent.Wait()
+	select {
+	case err := <-newHand:
+		t.Fatalf("rematch hand preceded captured observer snapshot: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	release()
+	select {
+	case <-snapshotDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("snapshot did not complete")
+	}
+	select {
+	case err := <-newHand:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("rematch did not start")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		watcher.mu.Lock()
+		kinds := append([]string(nil), watcher.kinds...)
+		watcher.mu.Unlock()
+		if len(kinds) >= 2 {
+			if kinds[0] != protocol.TState || kinds[1] != protocol.THandStarted {
+				t.Fatalf("observer order = %v", kinds)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("observer did not receive rematch hand: %v", kinds)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if sess.HandIndex() != 0 || sess.GameEnded() {
+		t.Fatalf("rematch did not progress to a new first hand: hand=%d ended=%v", sess.HandIndex(), sess.GameEnded())
 	}
 }
 
