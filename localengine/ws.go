@@ -26,6 +26,10 @@ type connection struct {
 	boardWrites [3]sync.Mutex
 }
 
+type driverRun struct {
+	rerun bool
+}
+
 func (s *Server) serveWS(w http.ResponseWriter, r *http.Request) {
 	if origin := r.Header.Get("Origin"); origin != "" {
 		u, err := url.Parse(origin)
@@ -501,8 +505,9 @@ func (s *Server) dispatchBound(c *connection, msg any) {
 		fill := m.FillBots == nil || *m.FillBots
 		err = s.startRoomLocked(c.room, sess, seat, fill)
 	case *protocol.Action:
-		err = sess.HandleAction(seat, m.Move)
-		if err == nil && sess.Phase() == live.PhaseHandEnd {
+		var applied bool
+		applied, err = sess.ApplyAction(seat, m.Move)
+		if err == nil && applied {
 			s.launch(func() { s.drive(sess) })
 		}
 	case *protocol.Leave:
@@ -565,6 +570,33 @@ func (s *Server) startRoomLocked(room *hub.Room, sess *live.Session, host int, f
 }
 
 func (s *Server) drive(sess *live.Session) {
+	s.driverMu.Lock()
+	if s.drivers == nil {
+		s.drivers = make(map[*live.Session]*driverRun)
+	}
+	if running := s.drivers[sess]; running != nil {
+		running.rerun = true
+		s.driverMu.Unlock()
+		return
+	}
+	running := &driverRun{}
+	s.drivers[sess] = running
+	s.driverMu.Unlock()
+
+	for {
+		s.drivePass(sess)
+		s.driverMu.Lock()
+		if !running.rerun || s.ctx.Err() != nil {
+			delete(s.drivers, sess)
+			s.driverMu.Unlock()
+			return
+		}
+		running.rerun = false
+		s.driverMu.Unlock()
+	}
+}
+
+func (s *Server) drivePass(sess *live.Session) {
 	// Check retirement and shutdown between bot moves, not only between hands.
 	steps := 0
 	for s.ctx.Err() == nil {

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -23,9 +24,10 @@ import (
 )
 
 type gatedBotProvider struct {
-	entered chan struct{}
-	release chan struct{}
-	calls   atomic.Int32
+	entered   chan struct{}
+	release   chan struct{}
+	calls     atomic.Int32
+	failFirst bool
 }
 
 type gatedBot struct {
@@ -45,6 +47,9 @@ func (b *gatedBot) Decide(view, legal any) (map[string]any, error) {
 	if b.provider.calls.Add(1) == 1 {
 		close(b.provider.entered)
 		<-b.provider.release
+		if b.provider.failFirst {
+			return nil, fmt.Errorf("synthetic first bot failure")
+		}
 	}
 	return b.BotPlayer.Decide(view, legal)
 }
@@ -610,6 +615,132 @@ func TestBotDriverStopsWhenRoomRetires(t *testing.T) {
 	}
 	if calls := bots.calls.Load(); calls != 1 {
 		t.Fatalf("driver made %d bot decisions after retirement began", calls)
+	}
+}
+
+func TestConcurrentDriversDoNotSkipHands(t *testing.T) {
+	s := startTestServer(t, Config{})
+	room, err := s.hub.Create("king")
+	if err != nil {
+		t.Fatal(err)
+	}
+	code := room.Code
+	sess := live.NewWithSource(room, rand.NewSource(1))
+	sess.DelegateRescueDrive()
+	s.mu.Lock()
+	s.sessions[code] = sess
+	s.mu.Unlock()
+	sess.UseBotTiers([]string{"h0", "h0", "h0", "h0"})
+	err = sess.BeginAt(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.Drive(); err != nil || sess.Phase() != live.PhaseHandEnd {
+		t.Fatalf("first hand did not finish: phase=%s err=%v", sess.Phase(), err)
+	}
+	phone := dialTest(t, s)
+	sendTest(t, phone, fmt.Sprintf(`{"v":0,"t":"join","code":%q}`, code))
+	readUntil(t, phone, "seat_assigned")
+	room.LockLobby()
+	room.UnlockLobby()
+
+	start := make(chan struct{})
+	var workers sync.WaitGroup
+	for i := 0; i < 128; i++ {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			<-start
+			s.drive(sess)
+		}()
+	}
+	workers.Add(1)
+	go func() {
+		defer workers.Done()
+		<-start
+		_ = phone.Close()
+	}()
+	close(start)
+	workers.Wait()
+	deadline := time.Now().Add(5 * time.Second)
+	for room.SeatState(0) != hub.SeatDisconnected && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if room.SeatState(0) != hub.SeatDisconnected {
+		t.Fatal("phone disconnect was not processed")
+	}
+	room.LockLobby()
+	room.UnlockLobby()
+	// Include any driver launched by the disconnect callback.
+	s.bg.Wait()
+	var hands []int
+	for _, event := range sess.Events() {
+		if event.Type == protocol.THandStarted {
+			hands = append(hands, event.Payload.(protocol.HandStarted).Index)
+		}
+	}
+	if len(hands) < 2 {
+		t.Fatalf("no following hand: %v", hands)
+	}
+	for i, hand := range hands {
+		if hand != i {
+			t.Fatalf("hand sequence is not consecutive: %v", hands)
+		}
+	}
+}
+
+func TestConcurrentDriverRequestsCoalesceAndRetry(t *testing.T) {
+	s := startTestServer(t, Config{})
+	code := createTVRoom(t, s, "king")
+	room, err := s.hub.Room(code)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess := s.session(code)
+	bots := &gatedBotProvider{
+		entered: make(chan struct{}), release: make(chan struct{}), failFirst: true,
+	}
+	release := sync.OnceFunc(func() { close(bots.release) })
+	defer release()
+	sess.UseBotProvider(bots)
+	sess.UseBotTiers([]string{"h0", "h0", "h0", "h0"})
+	room.LockLobby()
+	err = room.StartTableWithoutHost(true)
+	if err == nil {
+		err = sess.BeginAt(0)
+	}
+	room.UnlockLobby()
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstDone := make(chan struct{})
+	go func() {
+		defer close(firstDone)
+		s.drive(sess)
+	}()
+	select {
+	case <-bots.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first driver did not reach bot")
+	}
+	secondDone := make(chan struct{})
+	go func() {
+		defer close(secondDone)
+		s.drive(sess)
+	}()
+	select {
+	case <-secondDone:
+	case <-time.After(time.Second):
+		t.Fatal("concurrent request did not coalesce")
+	}
+	release()
+	select {
+	case <-firstDone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("coalesced driver did not finish")
+	}
+	if bots.calls.Load() < 2 {
+		t.Fatalf("pending request was lost after failure: %d calls", bots.calls.Load())
 	}
 }
 
