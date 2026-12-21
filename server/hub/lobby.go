@@ -304,6 +304,21 @@ func (r *Room) StartLobby(host int, fillBots bool) error {
 	if err := r.hostOnlyLocked(host); err != nil {
 		return err
 	}
+	return r.startLobbyLocked(fillBots)
+}
+
+// StartTableWithoutHost starts an explicit waiting table without host authority.
+// Callers must hold LockLobby until the session has dealt.
+func (r *Room) StartTableWithoutHost(fillBots bool) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.waiting || r.started {
+		return lobbyError(protocol.ErrCodePhasePlaying)
+	}
+	return r.startLobbyLocked(fillBots)
+}
+
+func (r *Room) startLobbyLocked(fillBots bool) error {
 	for i, seat := range r.seats {
 		if seat.State == SeatGone && !r.botSlots[i] && !fillBots {
 			return lobbyError(protocol.ErrCodeSeatsNotFilled)

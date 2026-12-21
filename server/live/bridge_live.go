@@ -206,6 +206,9 @@ func (s *Session) bridgeLegalLocked(seat int) (bids []string, pass bool, play []
 }
 
 func (s *Session) bridgeLegalJSONLocked(seat int) json.RawMessage {
+	if seat < 0 || seat >= Seats {
+		return nil
+	}
 	bids, pass, play := s.bridgeLegalLocked(seat)
 	out := struct {
 		Bid  []string `json:"bid"`
@@ -300,7 +303,9 @@ func (s *Session) bridgeStateForLocked(seat int) protocol.State {
 		}
 		info.Calls = append(info.Calls, bc)
 	}
-	info.Candidates = s.bridgeCandidatesLocked(seat)
+	if seat >= 0 && seat < Seats {
+		info.Candidates = s.bridgeCandidatesLocked(seat)
+	}
 	if s.phase == PhaseAuction {
 		var cur json.RawMessage
 		calls := g.auction.Calls()
@@ -315,7 +320,7 @@ func (s *Session) bridgeStateForLocked(seat int) protocol.State {
 			ActiveBidders: []int{int(g.auction.Turn())}, Phase: "bidding",
 		}
 	}
-	if s.phase == PhaseAuction || s.phase == PhasePlaying {
+	if seat >= 0 && seat < Seats && (s.phase == PhaseAuction || s.phase == PhasePlaying) {
 		hand := g.board.Hands[seat][:]
 		if g.round != nil {
 			hand = nil

@@ -122,6 +122,9 @@ func (s *Session) startSuecaHand() error {
 }
 
 func suecaLegalCodes(table *sueca.Table, phase string, seat int) json.RawMessage {
+	if seat < 0 || seat >= Seats {
+		return nil
+	}
 	codes := struct {
 		Bid         []string `json:"bid"`
 		Pass        bool     `json:"pass"`
@@ -172,7 +175,7 @@ func (s *Session) suecaStateForLocked(seat int) protocol.State {
 		state.Legal = suecaLegalCodes(s.sueca, s.phase, seat)
 		return state
 	}
-	if s.phase == PhaseAuction || s.phase == PhasePlaying {
+	if seat >= 0 && seat < Seats && (s.phase == PhaseAuction || s.phase == PhasePlaying) {
 		hand := sueca.SortHand(s.sueca.Hands[seat], s.sueca.Trump)
 		state.Hand = make([]string, 0, len(hand))
 		for _, card := range hand {
