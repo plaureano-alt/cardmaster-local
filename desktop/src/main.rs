@@ -3,7 +3,10 @@ use std::{
     net::{IpAddr, SocketAddr, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{mpsc, Mutex},
+    sync::{
+        atomic::{AtomicU8, Ordering},
+        mpsc, Arc, Mutex,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -82,39 +85,127 @@ fn readiness_instance(line: &str) -> Result<String, String> {
     Ok(id.to_string())
 }
 
+fn status_body(addr: SocketAddr) -> io::Result<String> {
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(300))?;
+    stream.set_read_timeout(Some(Duration::from_millis(500)))?;
+    stream.set_write_timeout(Some(Duration::from_millis(500)))?;
+    write!(
+        stream,
+        "GET /api/local/status HTTP/1.0\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+    )?;
+    let mut reader = BufReader::new(stream).take(65536);
+    let mut status = String::new();
+    reader.read_line(&mut status)?;
+    if !(status.starts_with("HTTP/1.0 200 ") || status.starts_with("HTTP/1.1 200 ")) {
+        return Err(io::Error::other("status endpoint unavailable"));
+    }
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 {
+            return Err(io::Error::other("invalid HTTP headers"));
+        }
+        if line == "\r\n" || line == "\n" {
+            break;
+        }
+    }
+    let mut body = String::new();
+    reader.read_to_string(&mut body)?;
+    Ok(body)
+}
+
 fn status_matches(addr: SocketAddr, expected: &str) -> bool {
-    let check = || -> io::Result<bool> {
-        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(300))?;
-        stream.set_read_timeout(Some(Duration::from_millis(500)))?;
-        stream.set_write_timeout(Some(Duration::from_millis(500)))?;
-        write!(
-            stream,
-            "GET /api/local/status HTTP/1.0\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
-        )?;
-        let mut reader = BufReader::new(stream).take(65536);
-        let mut status = String::new();
-        reader.read_line(&mut status)?;
-        if !(status.starts_with("HTTP/1.0 200 ") || status.starts_with("HTTP/1.1 200 ")) {
-            return Ok(false);
+    status_body(addr)
+        .ok()
+        .and_then(|body| serde_json::from_str::<serde_json::Value>(&body).ok())
+        .and_then(|value| value["instance_id"].as_str().map(|id| id == expected))
+        .unwrap_or(false)
+}
+
+fn status_active_rooms(body: &str) -> Option<u64> {
+    serde_json::from_str::<serde_json::Value>(body).ok()?["active_rooms"].as_u64()
+}
+
+fn query_active_rooms(addr: SocketAddr) -> Option<u64> {
+    status_active_rooms(&status_body(addr).ok()?)
+}
+
+fn requires_restart_confirmation(active_rooms: Option<u64>) -> bool {
+    active_rooms != Some(0)
+}
+
+fn confirm_network_mode_html() -> &'static str {
+    r#"<style>
+body { font: 14px system-ui, sans-serif; margin: 22px; }
+p { line-height: 1.4; }
+.actions { display: flex; justify-content: flex-end; gap: 12px; margin-top: 24px; }
+a { padding: 7px 14px; border: 1px solid #888; border-radius: 5px; color: inherit; text-decoration: none; }
+</style>
+<p>Changing network mode restarts the local server and ends active rooms. Continue?</p>
+<div class="actions">
+<a href="http://confirm.invalid/cancel">Cancel</a>
+<a href="http://confirm.invalid/restart">Restart</a>
+</div>"#
+}
+
+fn confirmation_script() -> String {
+    format!(
+        "window.addEventListener('DOMContentLoaded', () => {{ document.body.innerHTML = {}; }});",
+        serde_json::to_string(confirm_network_mode_html()).expect("static HTML is serializable")
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConfirmationAction {
+    Load,
+    Restart,
+    Cancel,
+    Block,
+}
+
+fn confirmation_action(url: &tauri::Url) -> ConfirmationAction {
+    match url.as_str() {
+        "about:blank" => ConfirmationAction::Load,
+        "http://confirm.invalid/restart" => ConfirmationAction::Restart,
+        "http://confirm.invalid/cancel" => ConfirmationAction::Cancel,
+        _ => ConfirmationAction::Block,
+    }
+}
+
+#[derive(Default)]
+struct DialogDecision(AtomicU8);
+
+impl DialogDecision {
+    fn choice(action: &ConfirmationAction) -> u8 {
+        match action {
+            ConfirmationAction::Restart => 1,
+            ConfirmationAction::Cancel => 2,
+            _ => 0,
         }
-        loop {
-            let mut line = String::new();
-            if reader.read_line(&mut line)? == 0 {
-                return Ok(false);
-            }
-            if line == "\r\n" || line == "\n" {
-                break;
-            }
-        }
-        let mut body = Vec::new();
-        reader.read_to_end(&mut body)?;
-        let value: serde_json::Value = match serde_json::from_slice(&body) {
-            Ok(value) => value,
-            Err(_) => return Ok(false),
-        };
-        Ok(value["instance_id"].as_str() == Some(expected))
-    };
-    check().unwrap_or(false)
+    }
+
+    fn choose(&self, action: &ConfirmationAction) -> bool {
+        let choice = Self::choice(action);
+        choice != 0
+            && self
+                .0
+                .compare_exchange(0, choice, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+    }
+
+    fn is_current(&self, action: &ConfirmationAction) -> bool {
+        let choice = Self::choice(action);
+        choice != 0 && self.0.load(Ordering::SeqCst) == choice
+    }
+
+    fn close(&self) {
+        self.0.store(3, Ordering::SeqCst);
+    }
+}
+
+fn url_socket_addr(url: &str) -> Option<SocketAddr> {
+    let url = tauri::Url::parse(url).ok()?;
+    let ip = url.host_str()?.trim_matches(['[', ']']).parse().ok()?;
+    Some(SocketAddr::new(ip, url.port_or_known_default()?))
 }
 
 fn sidecar_path(app: &tauri::App) -> io::Result<PathBuf> {
@@ -238,8 +329,167 @@ struct RuntimeState {
     path: PathBuf,
     settings: PathBuf,
     localhost_only: bool,
+    addr: Option<SocketAddr>,
+    confirming: bool,
     restarting: bool,
     exiting: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ConfirmationRequest {
+    Check,
+    Focus,
+    Busy,
+}
+
+type RestartInfo = (PathBuf, PathBuf, bool, bool, Option<Sidecar>);
+
+impl RuntimeState {
+    fn request_confirmation(&mut self) -> ConfirmationRequest {
+        if self.restarting || self.exiting {
+            ConfirmationRequest::Busy
+        } else if self.confirming {
+            ConfirmationRequest::Focus
+        } else {
+            self.confirming = true;
+            ConfirmationRequest::Check
+        }
+    }
+
+    fn begin_restart(&mut self) -> Option<RestartInfo> {
+        if !self.confirming || self.restarting || self.exiting {
+            return None;
+        }
+        self.restarting = true;
+        Some((
+            self.path.clone(),
+            self.settings.clone(),
+            self.localhost_only,
+            !self.localhost_only,
+            self.sidecar.take(),
+        ))
+    }
+}
+
+fn begin_network_restart(app: &tauri::AppHandle, toggle: &CheckMenuItem<tauri::Wry>) {
+    let state = app.state::<Mutex<RuntimeState>>();
+    let info = match state.lock() {
+        Ok(mut state) => state.begin_restart(),
+        Err(_) => None,
+    };
+    let Some((path, settings, old_mode, next, old_child)) = info else {
+        return;
+    };
+    let _ = toggle.set_enabled(false);
+    let app = app.clone();
+    let toggle = toggle.clone();
+    thread::spawn(move || {
+        let result = restart_sidecar(old_child, path.clone(), &settings, next, &[]);
+        let (child, url, mode) = match result {
+            Ok((child, url)) => (Some(child), Some(url), next),
+            Err(err) => {
+                eprintln!("network mode restart failed: {err}");
+                match start_sidecar(path, old_mode) {
+                    Ok((child, url)) => (Some(child), Some(url), old_mode),
+                    Err(err) => {
+                        eprintln!("network mode recovery failed: {err}");
+                        (None, None, old_mode)
+                    }
+                }
+            }
+        };
+        let state = app.state::<Mutex<RuntimeState>>();
+        if let Ok(mut state) = state.lock() {
+            if state.exiting {
+                return;
+            }
+            state.sidecar = child;
+            state.localhost_only = mode;
+            state.addr = url.as_deref().and_then(url_socket_addr);
+            state.restarting = false;
+        }
+        if let (Some(window), Some(url)) = (app.get_webview_window("main"), url) {
+            if let Ok(url) = url.parse() {
+                let _ = window.navigate(url);
+            }
+        }
+        let _ = toggle.set_checked(mode);
+        let _ = toggle.set_enabled(true);
+    });
+}
+
+fn show_network_confirmation(
+    app: &tauri::AppHandle,
+    toggle: &CheckMenuItem<tauri::Wry>,
+) -> tauri::Result<()> {
+    let main = app
+        .get_webview_window("main")
+        .ok_or_else(|| tauri::Error::WindowNotFound)?;
+    let navigation_app = app.clone();
+    let navigation_toggle = toggle.clone();
+    let decision = Arc::new(DialogDecision::default());
+    let navigation_decision = decision.clone();
+    let dialog = WebviewWindowBuilder::new(
+        app,
+        "confirm-network-mode",
+        WebviewUrl::External("about:blank".parse().expect("valid URL")),
+    )
+    .parent(&main)?
+    .title("Restart local server?")
+    .inner_size(420.0, 190.0)
+    .resizable(false)
+    .center()
+    .visible(false)
+    .initialization_script(confirmation_script())
+    .on_navigation(move |url| {
+        let action = confirmation_action(url);
+        if action == ConfirmationAction::Load {
+            return true;
+        }
+        if navigation_decision.choose(&action) {
+            let app = navigation_app.clone();
+            let toggle = navigation_toggle.clone();
+            let decision = navigation_decision.clone();
+            // Queue window destruction after the webview's navigation callback returns.
+            thread::spawn(move || {
+                let scheduler = app.clone();
+                let _ = scheduler.run_on_main_thread(move || {
+                    if !decision.is_current(&action) {
+                        return;
+                    }
+                    if action == ConfirmationAction::Restart {
+                        begin_network_restart(&app, &toggle);
+                    }
+                    if let Some(dialog) = app.get_webview_window("confirm-network-mode") {
+                        let _ = dialog.close();
+                    }
+                });
+            });
+        }
+        false
+    })
+    .build()?;
+    let close_app = app.clone();
+    dialog.on_window_event(move |event| {
+        if matches!(event, tauri::WindowEvent::Destroyed) {
+            decision.close();
+            if let Some(state) = close_app.try_state::<Mutex<RuntimeState>>() {
+                if let Ok(mut state) = state.lock() {
+                    state.confirming = false;
+                }
+            }
+            if let Some(main) = close_app.get_webview_window("main") {
+                let _ = main.set_enabled(true);
+            }
+        }
+    });
+    if let Err(err) = main.set_enabled(false).and_then(|_| dialog.show()) {
+        let _ = main.set_enabled(true);
+        let _ = dialog.close();
+        return Err(err);
+    }
+    let _ = dialog.set_focus();
+    Ok(())
 }
 
 fn main() {
@@ -254,6 +504,8 @@ fn main() {
                 path,
                 settings,
                 localhost_only,
+                addr: url_socket_addr(&url),
+                confirming: false,
                 restarting: false,
                 exiting: false,
             }));
@@ -277,54 +529,58 @@ fn main() {
                     return;
                 }
                 let state = app.state::<Mutex<RuntimeState>>();
-                let (path, settings, old_mode, next, old_child) = {
+                let (old_mode, addr, request) = {
                     let Ok(mut state) = state.lock() else { return };
-                    if state.restarting || state.exiting {
+                    let request = state.request_confirmation();
+                    (state.localhost_only, state.addr, request)
+                };
+                let _ = toggle.set_checked(old_mode);
+                match request {
+                    ConfirmationRequest::Busy => return,
+                    ConfirmationRequest::Focus => {
+                        if let Some(dialog) = app.get_webview_window("confirm-network-mode") {
+                            let _ = dialog.set_focus();
+                        }
                         return;
                     }
-                    state.restarting = true;
-                    (
-                        state.path.clone(),
-                        state.settings.clone(),
-                        state.localhost_only,
-                        !state.localhost_only,
-                        state.sidecar.take(),
-                    )
-                };
-                let _ = toggle.set_enabled(false);
+                    ConfirmationRequest::Check => {}
+                }
                 let app = app.clone();
                 let toggle = toggle.clone();
                 thread::spawn(move || {
-                    let result = restart_sidecar(old_child, path.clone(), &settings, next, &[]);
-                    let (child, url, mode) = match result {
-                        Ok((child, url)) => (Some(child), Some(url), next),
-                        Err(err) => {
-                            eprintln!("network mode restart failed: {err}");
-                            match start_sidecar(path, old_mode) {
-                                Ok((child, url)) => (Some(child), Some(url), old_mode),
-                                Err(err) => {
-                                    eprintln!("network mode recovery failed: {err}");
-                                    (None, None, old_mode)
+                    let active_rooms = addr.and_then(query_active_rooms);
+                    let scheduler = app.clone();
+                    let recovery_app = app.clone();
+                    if scheduler
+                        .run_on_main_thread(move || {
+                            let state = app.state::<Mutex<RuntimeState>>();
+                            if !state
+                                .lock()
+                                .map(|state| state.confirming && !state.exiting)
+                                .unwrap_or(false)
+                            {
+                                return;
+                            }
+                            if requires_restart_confirmation(active_rooms) {
+                                if let Err(err) = show_network_confirmation(&app, &toggle) {
+                                    eprintln!("network mode confirmation failed: {err}");
+                                    if let Ok(mut state) = state.lock() {
+                                        state.confirming = false;
+                                    }
+                                }
+                            } else {
+                                begin_network_restart(&app, &toggle);
+                                if let Ok(mut state) = state.lock() {
+                                    state.confirming = false;
                                 }
                             }
-                        }
-                    };
-                    let state = app.state::<Mutex<RuntimeState>>();
-                    if let Ok(mut state) = state.lock() {
-                        if state.exiting {
-                            return;
-                        }
-                        state.sidecar = child;
-                        state.localhost_only = mode;
-                        state.restarting = false;
-                    }
-                    if let (Some(window), Some(url)) = (app.get_webview_window("main"), url) {
-                        if let Ok(url) = url.parse() {
-                            let _ = window.navigate(url);
+                        })
+                        .is_err()
+                    {
+                        if let Ok(mut state) = recovery_app.state::<Mutex<RuntimeState>>().lock() {
+                            state.confirming = false;
                         }
                     }
-                    let _ = toggle.set_checked(mode);
-                    let _ = toggle.set_enabled(true);
                 });
             });
             WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url.parse()?))
@@ -362,6 +618,130 @@ mod tests {
         thread,
         time::Duration,
     };
+
+    #[test]
+    fn active_room_status_parses_unsigned_count_or_unknown() {
+        for (body, expected) in [
+            (r#"{"active_rooms":0}"#, Some(0)),
+            (r#"{"active_rooms":2}"#, Some(2)),
+            (r#"{}"#, None),
+            (r#"{"active_rooms":-1}"#, None),
+            (r#"{"active_rooms":"0"}"#, None),
+            ("not json", None),
+        ] {
+            assert_eq!(super::status_active_rooms(body), expected, "{body}");
+        }
+    }
+
+    #[test]
+    fn restart_confirmation_is_required_unless_status_is_zero() {
+        assert!(!super::requires_restart_confirmation(Some(0)));
+        assert!(super::requires_restart_confirmation(Some(2)));
+        assert!(super::requires_restart_confirmation(None));
+    }
+
+    #[test]
+    fn confirmation_html_offers_restart_and_cancel() {
+        let html = super::confirm_network_mode_html();
+        assert!(html.contains("http://confirm.invalid/restart"));
+        assert!(html.contains("http://confirm.invalid/cancel"));
+        let script = super::confirmation_script();
+        assert!(script.contains("DOMContentLoaded"));
+        assert!(script.contains("http://confirm.invalid/restart"));
+        assert!(script.contains("http://confirm.invalid/cancel"));
+    }
+
+    #[test]
+    fn confirmation_navigation_accepts_only_the_exact_choices() {
+        use super::ConfirmationAction::*;
+        for (url, expected) in [
+            ("about:blank", Load),
+            ("http://confirm.invalid/restart", Restart),
+            ("http://confirm.invalid/cancel", Cancel),
+            ("http://confirm.invalid/restart?x=1", Block),
+            ("https://confirm.invalid/restart", Block),
+            ("http://example.com/restart", Block),
+        ] {
+            assert_eq!(super::confirmation_action(&url.parse().unwrap()), expected);
+        }
+    }
+
+    #[test]
+    fn confirmation_accepts_only_the_first_live_choice() {
+        use super::ConfirmationAction::*;
+        let dialog = super::DialogDecision::default();
+        assert!(dialog.choose(&Cancel));
+        assert!(!dialog.choose(&Restart));
+        assert!(dialog.is_current(&Cancel));
+        dialog.close();
+        assert!(!dialog.is_current(&Cancel));
+        assert!(!dialog.choose(&Restart));
+        let other = super::DialogDecision::default();
+        assert!(other.choose(&Restart));
+        other.close();
+        assert!(!other.is_current(&Restart));
+    }
+
+    #[test]
+    fn confirmation_requests_are_serialized_and_cancel_keeps_mode() {
+        use super::ConfirmationRequest::*;
+        let mut state = super::RuntimeState {
+            sidecar: None,
+            path: PathBuf::from("locald"),
+            settings: PathBuf::from("settings.json"),
+            localhost_only: false,
+            addr: None,
+            confirming: false,
+            restarting: false,
+            exiting: false,
+        };
+        assert_eq!(state.request_confirmation(), Check);
+        assert_eq!(state.request_confirmation(), Focus);
+        state.confirming = false; // window closed or cancelled
+        assert!(!state.restarting);
+        assert!(!state.localhost_only);
+        assert_eq!(state.request_confirmation(), Check);
+        let (_, _, old_mode, next, _) = state.begin_restart().unwrap();
+        assert!(!old_mode);
+        assert!(next);
+        assert_eq!(state.request_confirmation(), Busy);
+        assert!(state.begin_restart().is_none());
+    }
+
+    #[test]
+    fn queries_active_rooms_from_http_status() {
+        for (body, code, expected) in [
+            (r#"{"active_rooms":0}"#, 200, Some(0)),
+            (r#"{"active_rooms":2}"#, 200, Some(2)),
+            (r#"{}"#, 200, None),
+            (r#"{"active_rooms":0}"#, 503, None),
+        ] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut request = String::new();
+                reader.read_line(&mut request).unwrap();
+                assert_eq!(request, "GET /api/local/status HTTP/1.0\r\n");
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                }
+                write!(
+                    stream,
+                    "HTTP/1.0 {code} Status\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            });
+            assert_eq!(super::query_active_rooms(addr), expected);
+            server.join().unwrap();
+        }
+    }
 
     #[test]
     fn localhost_only_setting_persists_and_defaults_to_lan() {
