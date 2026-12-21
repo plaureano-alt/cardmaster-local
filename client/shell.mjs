@@ -346,20 +346,20 @@ export function mountShell(ctx) {
     syncCompactTable, openSettings, authClient: features.authClient, personaStore, fetchHome,
     clearHome: () => { homeData = null; } });
   const screens = SCREENS.concat(online.additionalScreens());
-  let homeData = null, homeEpoch = 0, homeStatus = 'idle', retryingLan = false;
+  let homeData = null, homeEpoch = 0, homeStatus = 'idle';
   function isLocalMode() { return Boolean(features.localOnly || homeData?.local_mode); }
   function renderLocalRoom() {
-    const retryFocused = Boolean(C.doc.activeElement?.closest?.('[data-act="retry-lan"]'));
+    const focusedAct = C.doc.activeElement?.dataset?.act;
     render();
-    if (!retryFocused || S.screen !== 'room' || S.botPicker || S.lobbyHelpOpen || settingsOpen()) return;
-    (C.app.querySelector('[data-act="retry-lan"]') || C.app.querySelector('[data-act="copy-link"]'))?.focus?.();
+    if (!['retry-lan', 'copy-link'].includes(focusedAct) || S.screen !== 'room'
+      || S.botPicker || S.lobbyHelpOpen || settingsOpen()) return;
+    (C.app.querySelector(`[data-act="${focusedAct}"]`) || C.app.querySelector('[data-act="retry-lan"]'))?.focus?.();
   }
-  async function fetchHome({ retryLan = false } = {}) {
+  async function fetchHome() {
     const fetcher = C.doc.defaultView?.fetch?.bind(C.doc.defaultView);
     const epoch = ++homeEpoch, revision = accountState.revision;
     const current = () => epoch === homeEpoch && revision === accountState.revision;
     homeStatus = 'loading';
-    retryingLan = retryLan;
     if (S.screen === 'room' && isLocalMode()) renderLocalRoom();
     try {
       if (!fetcher) throw new Error('home unavailable');
@@ -369,7 +369,6 @@ export function mountShell(ctx) {
       if (!current()) return;
       homeData = data;
       homeStatus = 'loaded';
-      retryingLan = false;
       if (S.screen === 'home') {
         // A refreshed bulletin replaces its buttons; keep keyboard focus on the rank if still there.
         const focused = C.doc.activeElement;
@@ -385,12 +384,10 @@ export function mountShell(ctx) {
     } catch {
       if (!current()) return;
       homeStatus = 'failed';
-      retryingLan = false;
       if (S.screen === 'room' && isLocalMode()) renderLocalRoom();
     } finally {
       if (epoch === homeEpoch && revision !== accountState.revision && homeStatus === 'loading') {
         homeStatus = homeData ? 'loaded' : 'idle';
-        retryingLan = false;
         if (S.screen === 'room' && isLocalMode()) renderLocalRoom();
       }
     }
@@ -779,17 +776,17 @@ export function mountShell(ctx) {
         link = url.href;
         try { qr = qrSVG(link); } catch { /* Oversized addresses cannot be encoded. */ }
       }
+      const retry = `<button class="btn ghost" type="button" data-act="retry-lan"${homeStatus === 'loading' ? ' aria-disabled="true"' : ''}>${esc(C.T('loc.retry_lan'))}</button>`;
       if (!link) {
-        const retry = urls.length === 0 && (homeStatus !== 'loading' || retryingLan)
-          ? `<button class="btn ghost" type="button" data-act="retry-lan"${retryingLan ? ' aria-disabled="true"' : ''}>${esc(C.T('loc.retry_lan'))}</button>`
-          : `<p class="note" role="status">${esc(C.T('shell.waiting'))}</p>`;
-        return `<div class="setup-share-controls"><p>${esc(code)}</p>${retry}</div>`;
+        const waiting = homeStatus === 'loading' || urls.length > 0
+          ? `<p class="note" role="status">${esc(C.T('shell.waiting'))}</p>` : '';
+        return `<div class="setup-share-controls"><p>${esc(code)}</p>${waiting}${retry}</div>`;
       }
       const selector = urls.length > 1 ? `<label for="lan-interface">${esc(C.T('loc.lan_interface'))}</label>`
         + `<select id="lan-interface">${urls.map((url) => `<option value="${esc(url)}"${url === base ? ' selected' : ''}>${esc(url)}</option>`).join('')}</select>` : '';
       return `<div class="setup-share-controls">${selector}<p>${esc(C.T('loc.qr_title'))}</p>${qr}`
         + `<div class="linkrow"><input type="text" id="fLink" readonly value="${esc(link)}" aria-label="${esc(C.T('room.invite'))}">`
-        + `<button class="btn ghost sm copy-link" type="button" data-act="copy-link">${esc(C.T('room.copy_link'))}</button></div></div>`;
+        + `<button class="btn ghost sm copy-link" type="button" data-act="copy-link">${esc(C.T('room.copy_link'))}</button></div>${retry}</div>`;
     }
     const link = inviteURL(loc.href, code);
     return `<div class="setup-share-controls">` +
@@ -1282,7 +1279,7 @@ export function mountShell(ctx) {
     const set = (key, value) => C.settings.set(key, value);
     switch (act) {
       case 'retry-lan':
-        if (S.screen === 'room' && isLocalMode() && homeStatus !== 'loading') void fetchHome({ retryLan: true });
+        if (S.screen === 'room' && isLocalMode() && homeStatus !== 'loading') void fetchHome();
         break;
       case 'quick-play':
         quickPlay(el.dataset.game);
@@ -1820,6 +1817,9 @@ export function mountShell(ctx) {
   C.doc.defaultView?.addEventListener?.('resize', measureAppbar);
   // A long room can scroll the non-sticky header partly or fully offscreen.
   C.doc.defaultView?.addEventListener?.('scroll', measureAppbar, { passive: true });
+  C.doc.defaultView?.addEventListener?.('online', () => {
+    if (S.screen === 'room' && isLocalMode()) void fetchHome();
+  });
   measureAppbar();
 
   // listeners
