@@ -61,6 +61,21 @@ func dialTest(t *testing.T, s *Server) *ws.Client {
 	return c
 }
 
+func TestClosedTracksServerShutdown(t *testing.T) {
+	s := startTestServer(t, Config{})
+	if s.Closed() {
+		t.Fatal("new server is closed")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := s.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !s.Closed() {
+		t.Fatal("closed server reported open")
+	}
+}
+
 func sendTest(t *testing.T, c *ws.Client, raw string) {
 	t.Helper()
 	if err := c.WriteText([]byte(raw)); err != nil {

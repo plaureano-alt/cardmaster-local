@@ -10,6 +10,7 @@
     <string name="cancel">Cancel</string>
     <string name="startup_error">Could not start the local game service.</string>
     <string name="stop_error">Could not stop the server. It may still be running; please try again.</string>
+    <string name="retry_stop">Retry Stop</string>
     <string name="notification_denied">Notifications are off. Use Back on the home page to stop the server.</string>
     <string name="browser_error">No browser is available for this link.</string>
 </resources>

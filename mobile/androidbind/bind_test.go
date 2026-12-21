@@ -90,10 +90,124 @@ func TestStopErrorClearsClosedServerAndAllowsRestart(t *testing.T) {
 	if got := Port(); got != 0 {
 		t.Fatalf("closed server still reports port %d", got)
 	}
+	if len(draining) != 1 {
+		t.Fatalf("draining servers = %d, want 1", len(draining))
+	}
 	_ = conn.Close()
 	closeLocal = originalClose
+	if err := Stop(); err != nil {
+		t.Fatalf("retry stop: %v", err)
+	}
+	if len(draining) != 0 {
+		t.Fatalf("draining servers after retry = %d", len(draining))
+	}
 	if port, err := Start(dir, true); err != nil || port <= 0 {
 		t.Fatalf("restart port = %d, error = %v", port, err)
+	}
+}
+
+func TestHealthyWhileRequestRemainsBlocked(t *testing.T) {
+	original := startLocal
+	startLocal = func(cfg localengine.Config) (*localengine.Server, error) {
+		cfg.UpstreamOrigin = "http://127.0.0.1:1"
+		cfg.UpstreamWS = "ws://127.0.0.1:1/ws"
+		return localengine.Start(cfg)
+	}
+	t.Cleanup(func() {
+		_ = Stop()
+		startLocal = original
+	})
+	port, err := Start(t.TempDir(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := fmt.Fprint(conn, "POST /api/local/tv-room HTTP/1.1\r\nHost: localhost\r\nContent-Length: 128\r\nExpect: 100-continue\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	line, err := bufio.NewReader(conn).ReadString('\n')
+	if err != nil || !strings.Contains(line, "100 Continue") {
+		t.Fatalf("request did not reach handler: %q (%v)", line, err)
+	}
+	timer := time.NewTimer(1600 * time.Millisecond)
+	defer timer.Stop()
+	<-timer.C
+	if !Healthy() {
+		t.Fatal("active server reported unhealthy while handler was blocked")
+	}
+	_ = conn.Close()
+	if err := Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if Healthy() {
+		t.Fatal("stopped server reported healthy")
+	}
+}
+
+func TestStopRetriesAllDrainingServersAndClosesActive(t *testing.T) {
+	originalStart, originalClose := startLocal, closeLocal
+	startLocal = func(cfg localengine.Config) (*localengine.Server, error) {
+		cfg.UpstreamOrigin = "http://127.0.0.1:1"
+		cfg.UpstreamWS = "ws://127.0.0.1:1/ws"
+		return localengine.Start(cfg)
+	}
+	t.Cleanup(func() {
+		closeLocal = originalClose
+		_ = Stop()
+		startLocal = originalStart
+	})
+	failure := errors.New("still draining")
+	failing := map[*localengine.Server]bool{}
+	calls := map[*localengine.Server]int{}
+	closeLocal = func(s *localengine.Server, ctx context.Context) error {
+		calls[s]++
+		if err := originalClose(s, ctx); err != nil {
+			return err
+		}
+		if failing[s] {
+			return failure
+		}
+		return nil
+	}
+	dir := t.TempDir()
+	if _, err := Start(dir, true); err != nil {
+		t.Fatal(err)
+	}
+	first := server
+	failing[first] = true
+	if err := Stop(); !errors.Is(err, failure) {
+		t.Fatalf("first stop error = %v", err)
+	}
+	if _, err := Start(dir, true); err != nil {
+		t.Fatal(err)
+	}
+	second := server
+	failing[second] = true
+	if err := Stop(); !errors.Is(err, failure) || len(draining) != 2 {
+		t.Fatalf("second stop error = %v, draining = %d", err, len(draining))
+	}
+	if _, err := Start(dir, true); err != nil {
+		t.Fatal(err)
+	}
+	third := server
+	failing[first] = false
+	if err := Stop(); !errors.Is(err, failure) {
+		t.Fatalf("third stop error = %v", err)
+	}
+	if Port() != 0 || len(draining) != 1 || draining[0] != second {
+		t.Fatalf("active or draining state is wrong, port = %d, draining = %d", Port(), len(draining))
+	}
+	if calls[first] != 3 || calls[second] != 2 || calls[third] != 1 {
+		t.Fatalf("close calls = %d, %d, %d", calls[first], calls[second], calls[third])
+	}
+	failing[second] = false
+	if err := Stop(); err != nil || len(draining) != 0 {
+		t.Fatalf("final retry error = %v, draining = %d", err, len(draining))
 	}
 }
 

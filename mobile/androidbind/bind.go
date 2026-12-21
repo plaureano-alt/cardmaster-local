@@ -4,10 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
-	"net"
-	"net/http"
-	"strconv"
 	"sync"
 	"time"
 
@@ -17,6 +13,7 @@ import (
 var (
 	mu         sync.Mutex
 	server     *localengine.Server
+	draining   []*localengine.Server
 	startLocal = localengine.Start
 	closeLocal = (*localengine.Server).Close
 )
@@ -48,35 +45,11 @@ func Port() int {
 	return server.Port()
 }
 
-// Healthy verifies that the retained server, rather than another listener,
-// is responding on its loopback port.
+// Healthy reports the in-process lifecycle state without a network probe.
 func Healthy() bool {
 	mu.Lock()
 	defer mu.Unlock()
-	if server == nil {
-		return false
-	}
-	client := &http.Client{
-		Timeout:   time.Second,
-		Transport: &http.Transport{DisableKeepAlives: true},
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
-	address := net.JoinHostPort("127.0.0.1", strconv.Itoa(server.Port()))
-	resp, err := client.Get("http://" + address + "/api/local/status")
-	if err != nil {
-		return false
-	}
-	defer resp.Body.Close()
-	var status struct {
-		LocalMode  bool   `json:"local_mode"`
-		Port       int    `json:"port"`
-		InstanceID string `json:"instance_id"`
-	}
-	return resp.StatusCode == http.StatusOK &&
-		json.NewDecoder(io.LimitReader(resp.Body, 65536)).Decode(&status) == nil &&
-		status.LocalMode && status.Port == server.Port() && status.InstanceID == server.InstanceID()
+	return server != nil && !server.Closed()
 }
 
 func LANURLsJSON() string {
@@ -111,12 +84,27 @@ func ActiveRooms() int {
 func Stop() error {
 	mu.Lock()
 	defer mu.Unlock()
-	if server == nil {
+	if server == nil && len(draining) == 0 {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	err := closeLocal(server, ctx)
+	pending := draining
+	draining = nil
+	active := server
 	server = nil
-	return err
+	var result error
+	if active != nil {
+		if err := closeLocal(active, ctx); err != nil {
+			draining = append(draining, active)
+			result = errors.Join(result, err)
+		}
+	}
+	for _, s := range pending {
+		if err := closeLocal(s, ctx); err != nil {
+			draining = append(draining, s)
+			result = errors.Join(result, err)
+		}
+	}
+	return result
 }

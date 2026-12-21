@@ -121,7 +121,14 @@ internal class EngineLifecycle(
 
 internal enum class ActivityEngineAction { WAIT, READY, FINISH, START_ERROR, STOP_ERROR }
 
-internal class ActivityEngineState(private val requestedStartId: Long) {
+internal class ActivityEngineState(private var requestedStartId: Long) {
+    fun recoverAfterStopError(hasPage: Boolean, newStartId: Long): Boolean {
+        if (hasPage) return false
+        require(newStartId > requestedStartId)
+        requestedStartId = newStartId
+        return true
+    }
+
     fun onUpdate(snapshot: EngineSnapshot): ActivityEngineAction {
         // Stops retain the ID of the most recent start; an older ID predates this activity.
         if (snapshot.startRequestId < requestedStartId) return ActivityEngineAction.WAIT

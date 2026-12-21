@@ -1,7 +1,9 @@
 package com.plaureano.cardmaster.local
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class EngineLifecycleTest {
@@ -189,5 +191,27 @@ class EngineLifecycleTest {
             EngineSnapshot(EngineStatus.STOP_FAILED, 8765, IllegalStateException("cannot close"), startRequestId = 42)
         ))
         assertEquals(ActivityEngineAction.FINISH, view.onUpdate(EngineSnapshot(EngineStatus.STOPPED, 0, startRequestId = 42)))
+    }
+
+    @Test fun dismissingStopErrorRestartsBlankActivityWithFreshRequest() {
+        val view = ActivityEngineState(42)
+        assertEquals(ActivityEngineAction.STOP_ERROR, view.onUpdate(
+            EngineSnapshot(EngineStatus.STOP_FAILED, 0, startRequestId = 42)
+        ))
+        assertTrue(view.recoverAfterStopError(hasPage = false, newStartId = 43))
+        assertEquals(ActivityEngineAction.WAIT, view.onUpdate(
+            EngineSnapshot(EngineStatus.STOP_FAILED, 0, startRequestId = 42)
+        ))
+        assertEquals(ActivityEngineAction.READY, view.onUpdate(
+            EngineSnapshot(EngineStatus.RUNNING, 8765, startRequestId = 43)
+        ))
+    }
+
+    @Test fun dismissingStopErrorKeepsAnInitializedPage() {
+        val view = ActivityEngineState(42)
+        assertFalse(view.recoverAfterStopError(hasPage = true, newStartId = 43))
+        assertEquals(ActivityEngineAction.READY, view.onUpdate(
+            EngineSnapshot(EngineStatus.RUNNING, 8765, startRequestId = 42)
+        ))
     }
 }

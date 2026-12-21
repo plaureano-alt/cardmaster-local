@@ -89,23 +89,27 @@ class MainActivity : Activity() {
         }
         setContentView(webView)
         webView.requestFocus()
+        startAndBind(startRequestId)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+        }
+    }
+
+    private fun startAndBind(requestId: Long) {
         val serviceIntent = Intent(this, LocalEngineService::class.java)
-            .putExtra(LocalEngineService.EXTRA_START_REQUEST, startRequestId)
+            .putExtra(LocalEngineService.EXTRA_START_REQUEST, requestId)
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 startForegroundService(serviceIntent)
             } else {
                 startService(serviceIntent)
             }
-            bound = bindService(serviceIntent, connection, Context.BIND_AUTO_CREATE)
+            if (!bound) bound = bindService(serviceIntent, connection, Context.BIND_AUTO_CREATE)
             if (!bound) showStartupError()
         } catch (_: RuntimeException) {
             showStartupError()
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) {
-            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
         }
     }
 
@@ -137,8 +141,27 @@ class MainActivity : Activity() {
 
     private fun showStopError() {
         AlertDialog.Builder(this).setMessage(R.string.stop_error)
-            .setPositiveButton(android.R.string.ok, null)
+            .setPositiveButton(R.string.retry_stop) { _, _ ->
+                shownError = null
+                try {
+                    LocalEngineService.requestStop(this)
+                } catch (_: RuntimeException) {
+                    showStopError()
+                }
+            }
+            .setNegativeButton(android.R.string.ok) { _, _ -> recoverBlankPage() }
+            .setOnCancelListener { recoverBlankPage() }
             .show()
+    }
+
+    private fun recoverBlankPage() {
+        if (isFinishing || isDestroyed || webView.url != null) return
+        val requestId = LocalEngineService.nextStartRequestId()
+        if (activityState.recoverAfterStopError(hasPage = webView.url != null, newStartId = requestId)) {
+            currentPort = 0
+            shownError = null
+            startAndBind(requestId)
+        }
     }
 
     override fun onRequestPermissionsResult(

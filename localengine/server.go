@@ -194,6 +194,12 @@ func startWithLANIPs(cfg Config, lanIPsFn func() ([]string, error)) (*Server, er
 
 func (s *Server) Port() int { return s.listener.Addr().(*net.TCPAddr).Port }
 
+func (s *Server) Closed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closed
+}
+
 func (s *Server) InstanceID() string { return s.instanceID }
 
 func (s *Server) ActiveRooms() int { return s.activeRoomCount() }
