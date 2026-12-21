@@ -1,0 +1,64 @@
+import Foundation
+
+public enum AppleHealthStatus: String {
+    case healthy, dead, unknown
+}
+
+public protocol AppleEngineBackend: AnyObject {
+    func currentPort() -> Int
+    func healthStatus() -> AppleHealthStatus
+    func start(localhostOnly: Bool) throws -> Int
+    func stop() throws
+}
+
+public final class AppleEngineLifecycle {
+    private let backend: AppleEngineBackend
+    private let lock = NSRecursiveLock()
+
+    public init(backend: AppleEngineBackend) {
+        self.backend = backend
+    }
+
+    public func start(localhostOnly: Bool) throws -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        let port = backend.currentPort()
+        if port > 0 {
+            if backend.healthStatus() != .dead { return port }
+            try backend.stop()
+        }
+        return try validatedStart(localhostOnly: localhostOnly)
+    }
+
+    public func stop() throws {
+        lock.lock()
+        defer { lock.unlock() }
+        try backend.stop()
+    }
+
+    public func restart(localhostOnly: Bool) throws -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        try backend.stop()
+        return try validatedStart(localhostOnly: localhostOnly)
+    }
+
+    private func validatedStart(localhostOnly: Bool) throws -> Int {
+        let port = try backend.start(localhostOnly: localhostOnly)
+        guard (1...65535).contains(port) else {
+            throw NSError(domain: "CardMasterLocal", code: 1, userInfo: [NSLocalizedDescriptionKey: "The server did not return a valid port."])
+        }
+        return port
+    }
+
+    public static func requiresRestartConfirmation(activeRooms: Int?) -> Bool {
+        guard let activeRooms else { return true }
+        return activeRooms != 0
+    }
+
+    public static func parseLANURLsJSON(_ json: String) -> [String] {
+        guard let data = json.data(using: .utf8),
+              let urls = try? JSONDecoder().decode([String].self, from: data) else { return [] }
+        return urls
+    }
+}

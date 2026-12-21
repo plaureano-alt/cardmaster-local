@@ -1,0 +1,106 @@
+import XCTest
+@testable import CardMasterLocalCore
+
+private final class FakeEngine: AppleEngineBackend {
+    var port = 4000
+    var health: AppleHealthStatus = .healthy
+    var events: [String] = []
+    var stopFails = false
+    func currentPort() -> Int { port }
+    func healthStatus() -> AppleHealthStatus { health }
+    func start(localhostOnly: Bool) throws -> Int {
+        events.append("start:\(localhostOnly)")
+        port = 5000
+        return port
+    }
+    func stop() throws {
+        events.append("stop")
+        if stopFails { throw NSError(domain: "test", code: 1) }
+        port = 0
+    }
+}
+
+private final class BlockingEngine: AppleEngineBackend {
+    let enteredStart = DispatchSemaphore(value: 0)
+    let releaseStart = DispatchSemaphore(value: 0)
+    let stopped = DispatchSemaphore(value: 0)
+    func currentPort() -> Int { 0 }
+    func healthStatus() -> AppleHealthStatus { .dead }
+    func start(localhostOnly: Bool) throws -> Int {
+        enteredStart.signal()
+        _ = releaseStart.wait(timeout: .now() + 5)
+        return 5000
+    }
+    func stop() throws { stopped.signal() }
+}
+
+final class AppleEngineLifecycleTests: XCTestCase {
+    func testUnknownHealthPreservesExistingServer() throws {
+        let backend = FakeEngine()
+        backend.health = .unknown
+        let lifecycle = AppleEngineLifecycle(backend: backend)
+        XCTAssertEqual(try lifecycle.start(localhostOnly: false), 4000)
+        XCTAssertEqual(backend.events, [])
+    }
+
+    func testDeadServerIsStoppedBeforeReplacement() throws {
+        let backend = FakeEngine()
+        backend.health = .dead
+        let lifecycle = AppleEngineLifecycle(backend: backend)
+        XCTAssertEqual(try lifecycle.start(localhostOnly: true), 5000)
+        XCTAssertEqual(backend.events, ["stop", "start:true"])
+    }
+
+    func testExplicitRestartStopsFirst() throws {
+        let backend = FakeEngine()
+        let lifecycle = AppleEngineLifecycle(backend: backend)
+        XCTAssertEqual(try lifecycle.restart(localhostOnly: false), 5000)
+        XCTAssertEqual(backend.events, ["stop", "start:false"])
+    }
+
+    func testFailedStopDoesNotStartReplacement() {
+        let backend = FakeEngine()
+        backend.health = .dead
+        backend.stopFails = true
+        let lifecycle = AppleEngineLifecycle(backend: backend)
+        XCTAssertThrowsError(try lifecycle.start(localhostOnly: false))
+        XCTAssertEqual(backend.events, ["stop"])
+    }
+
+    func testStopWaitsUntilConcurrentStartFinishes() {
+        let backend = BlockingEngine()
+        let lifecycle = AppleEngineLifecycle(backend: backend)
+        let attemptingStop = DispatchSemaphore(value: 0)
+        let group = DispatchGroup()
+        group.enter()
+        DispatchQueue.global().async {
+            _ = try? lifecycle.start(localhostOnly: false)
+            group.leave()
+        }
+        XCTAssertEqual(backend.enteredStart.wait(timeout: .now() + 5), .success)
+        group.enter()
+        DispatchQueue.global().async {
+            attemptingStop.signal()
+            try? lifecycle.stop()
+            group.leave()
+        }
+        XCTAssertEqual(attemptingStop.wait(timeout: .now() + 5), .success)
+        XCTAssertEqual(backend.stopped.wait(timeout: .now() + 0.1), .timedOut)
+        backend.releaseStart.signal()
+        XCTAssertEqual(group.wait(timeout: .now() + 5), .success)
+        XCTAssertEqual(backend.stopped.wait(timeout: .now() + 1), .success)
+    }
+
+    func testConfirmationTreatsUnknownAndNonzeroAsUnsafe() {
+        XCTAssertFalse(AppleEngineLifecycle.requiresRestartConfirmation(activeRooms: 0))
+        XCTAssertTrue(AppleEngineLifecycle.requiresRestartConfirmation(activeRooms: 1))
+        XCTAssertTrue(AppleEngineLifecycle.requiresRestartConfirmation(activeRooms: -1))
+        XCTAssertTrue(AppleEngineLifecycle.requiresRestartConfirmation(activeRooms: nil))
+    }
+
+    func testLANURLJSONRejectsMalformedAndNonStringArrays() {
+        XCTAssertEqual(AppleEngineLifecycle.parseLANURLsJSON("[\"http://192.168.1.3:5000/\"]"), ["http://192.168.1.3:5000/"])
+        XCTAssertEqual(AppleEngineLifecycle.parseLANURLsJSON("bad"), [])
+        XCTAssertEqual(AppleEngineLifecycle.parseLANURLsJSON("[1]"), [])
+    }
+}
