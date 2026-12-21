@@ -403,7 +403,18 @@ main[data-screen="room"] .code { padding: 8px; margin: 8px 0; }
 main[data-screen="room"] .linkrow input { min-width: 0; }
 .invite-qr { display: block; width: min(100%, 160px); height: auto; margin: var(--s2) auto; }
 body.tv-mode :focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
-.tv-qr { width: min(100%, 260px); }
+body.tv-mode main[data-screen="tv-room"] { max-width: min(920px, calc(100vw - 32px)); }
+body.tv-mode .tv-room-grid {
+  display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 16px; align-items: center;
+}
+body.tv-mode .tv-room-grid .setup-share-controls p,
+body.tv-mode .tv-room-grid .linkrow { margin: 0; }
+body.tv-mode .tv-room-grid .tv-qr { margin: 0 auto; }
+@media (max-width: 639px) {
+  body.tv-mode .tv-room-grid { grid-template-columns: 1fr; }
+}
+.tv-qr { width: min(100%, 190px); }
 #table-notice { position: fixed; z-index: 50; inset: auto var(--s3) var(--s3); padding: var(--s3); background: var(--panel); color: var(--danger); border: 2px solid var(--danger); border-radius: var(--radius); }
 .invite-panel .linkrow { flex-wrap: wrap; }
 .invite-panel .linkrow input { flex: 1 1 180px; }

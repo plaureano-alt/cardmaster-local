@@ -621,10 +621,10 @@ export function mountShell(ctx) {
       const seats = Array.from({ length: game.seats }, (_, i) =>
         `<div class="seat" data-seat="${i}" data-slot="${slotForSeat(i, 0, game.seats)}"><div class="who">${esc(bySeat.get(i)?.name || C.T('room.seat_open'))}</div></div>`).join('');
       return panel(`<h1 class="title">${esc(game.name)} · ${esc(C.client.room.code || S.code)}</h1>`
-        + `<p>${esc(C.T('loc.tv_mode_hint'))}</p><section class="invite-panel">${inviteMarkup()}</section>`
-        + `<div class="ring">${seats}</div><div class="rowline lobby-actions">`
+        + `<p>${esc(C.T('loc.tv_mode_hint'))}</p><div class="tv-room-grid"><section class="invite-panel">${inviteMarkup()}</section>`
+        + `<div class="tv-room-side"><div class="ring">${seats}</div><div class="rowline lobby-actions">`
         + (S.tvFailed ? '' : `<button class="btn" type="button" data-act="tv-start"${S.tvPending ? ' aria-disabled="true"' : ''}>${esc(C.T('loc.tv_start_game'))}</button>`)
-        + `<button class="btn ghost danger" type="button" data-act="leave">${esc(C.T('shell.leave'))}</button></div>${notice()}`, game.id);
+        + `<button class="btn ghost danger" type="button" data-act="leave">${esc(C.T('shell.leave'))}</button></div></div></div>${notice()}`, game.id);
     },
     playing() {
       // table-v0 (styles.css): the felt lives full-bleed in <section id="table">,
