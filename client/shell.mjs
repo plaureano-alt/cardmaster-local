@@ -217,6 +217,7 @@ export function displayName(value, placeholder = '') {
 
 /** Screens (shell-v0): landing, host hub, join, persona, room, in-game stub. */
 const SCREENS = ['home', 'host', 'browse', 'leaderboard', 'join', 'persona', 'room', 'playing'];
+const MAX_HOME_SYNC_RETRIES = 4;
 
 /**
  * Mount the shell: renders screens, wires the client FSM to them, owns the
@@ -350,7 +351,7 @@ export function mountShell(ctx) {
       || S.botPicker || S.lobbyHelpOpen || settingsOpen()) return;
     (C.app.querySelector(`[data-act="${focusedAct}"]`) || C.app.querySelector('[data-act="retry-lan"]'))?.focus?.();
   }
-  async function fetchHome(isRetry = false) {
+  async function fetchHome(retryCount = 0) {
     if (disposed) return;
     clearHomeRetry();
     const fetcher = C.doc.defaultView?.fetch?.bind(C.doc.defaultView);
@@ -367,10 +368,10 @@ export function mountShell(ctx) {
       if (!current()) return;
       homeData = data;
       homeStatus = 'loaded';
-      if (!isRetry && data?.local_mode && data?.syncing === true && S.screen === requestedScreen) {
+      if (retryCount < MAX_HOME_SYNC_RETRIES && data?.local_mode && data?.syncing === true && S.screen === requestedScreen) {
         homeRetryTimer = (C.doc.defaultView?.setTimeout || setTimeout)(() => {
           homeRetryTimer = null;
-          void fetchHome(true);
+          void fetchHome(retryCount + 1);
         }, 1200);
       }
       if (S.screen === 'home') {
