@@ -291,7 +291,7 @@ func (s *Server) launch(fn func()) bool {
 }
 
 func (s *Server) status(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, map[string]any{"local_mode": true, "port": s.Port(), "lan_urls": s.LANURLs(), "instance_id": s.InstanceID()})
+	writeJSON(w, map[string]any{"local_mode": true, "port": s.Port(), "lan_urls": s.LANURLs(), "instance_id": s.InstanceID(), "active_rooms": s.activeRoomCount()})
 }
 
 func writeJSON(w http.ResponseWriter, v any) {

@@ -142,6 +142,54 @@ func TestStatusHasUniqueInstanceID(t *testing.T) {
 	}
 }
 
+func TestStatusActiveRoomsTracksRoomLifecycle(t *testing.T) {
+	s := startTestServer(t, Config{})
+	client := &http.Client{Timeout: time.Second}
+	count := func() int {
+		t.Helper()
+		resp, err := client.Get(urlFor(s, "/api/local/status"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var status struct {
+			ActiveRooms *int `json:"active_rooms"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&status); err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode != http.StatusOK || status.ActiveRooms == nil {
+			t.Fatalf("status %d, active_rooms %v", resp.StatusCode, status.ActiveRooms)
+		}
+		return *status.ActiveRooms
+	}
+	if got := count(); got != 0 {
+		t.Fatalf("initial active rooms = %d, want 0", got)
+	}
+	host := dialTest(t, s)
+	sendTest(t, host, `{"v":0,"t":"room_create","game":"king"}`)
+	readUntil(t, host, "seat_assigned")
+	code := readUntil(t, host, "room")["code"].(string)
+	if got := count(); got != 1 {
+		t.Fatalf("active rooms after create = %d, want 1", got)
+	}
+	peer := dialTest(t, s)
+	sendTest(t, peer, fmt.Sprintf(`{"v":0,"t":"join","code":%q}`, code))
+	readUntil(t, peer, "seat_assigned")
+	sendTest(t, peer, `{"v":0,"t":"leave"}`)
+	sendTest(t, host, `{"v":0,"t":"leave"}`)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if got := count(); got == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("active rooms did not reach 0 after players left")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 func TestWildcardAvoidsOccupiedLoopback(t *testing.T) {
 	occupied, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -490,9 +538,22 @@ func TestStartRecoversFromInitialLANDiscoveryFailure(t *testing.T) {
 	}
 
 	// Drive the background poll without invoking the on-demand reconciliation.
-	ticks <- time.Now()
-	<-reconciled
-	owned := <-bound
+	select {
+	case ticks <- time.Now():
+	case <-time.After(5 * time.Second):
+		t.Fatal("background poll did not receive tick")
+	}
+	select {
+	case <-reconciled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("background poll did not reconcile")
+	}
+	var owned net.Addr
+	select {
+	case owned = <-bound:
+	case <-time.After(5 * time.Second):
+		t.Fatal("background poll did not bind a listener")
+	}
 	s.lanMu.Lock()
 	listener := s.lanListeners[address]
 	s.lanMu.Unlock()

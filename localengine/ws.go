@@ -190,6 +190,12 @@ func (s *Server) session(code string) *live.Session {
 	return s.sessions[code]
 }
 
+func (s *Server) activeRoomCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.sessions)
+}
+
 func (s *Server) retireRoom(code string) {
 	room, err := s.hub.Room(code)
 	if err == nil {
