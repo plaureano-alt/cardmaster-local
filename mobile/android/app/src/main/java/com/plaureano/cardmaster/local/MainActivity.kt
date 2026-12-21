@@ -1,6 +1,7 @@
 package com.plaureano.cardmaster.local
 
 import android.Manifest
+import android.app.Activity
 import android.app.AlertDialog
 import android.app.UiModeManager
 import android.content.ActivityNotFoundException
@@ -19,27 +20,41 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Toast
-import android.app.Activity
 
 class MainActivity : Activity() {
     private lateinit var webView: WebView
     private var bound = false
     private var engine: LocalEngineService.EngineBinder? = null
     private var currentPort = 0
-    private val engineListener: (Int, String?) -> Unit = { port, error ->
-        when {
-            error != null -> AlertDialog.Builder(this)
-                .setMessage(error)
-                .setPositiveButton(android.R.string.ok) { _, _ -> finish() }
-                .setOnCancelListener { finish() }
-                .show()
-            port > 0 -> {
-                if (currentPort != port) {
-                    currentPort = port
-                    webView.loadUrl(UrlRouter.startUrl(port, isTelevision()))
+    private val activityState = ActivityEngineState()
+    private var shownError: EngineStatus? = null
+    private val engineListener: (EngineSnapshot) -> Unit = { state ->
+        when (activityState.onUpdate(state)) {
+            ActivityEngineAction.START_ERROR -> {
+                if (shownError != state.status) {
+                    shownError = state.status
+                    showStartupError()
                 }
             }
-            else -> finish()
+            ActivityEngineAction.STOP_ERROR -> {
+                if (shownError != state.status) {
+                    shownError = state.status
+                    showStopError()
+                }
+            }
+            ActivityEngineAction.READY -> {
+                shownError = null
+                if (currentPort != state.port) {
+                    currentPort = state.port
+                    webView.loadUrl(UrlRouter.startUrl(state.port, isTelevision()))
+                }
+            }
+            ActivityEngineAction.FINISH -> finishAndRemoveTask()
+            ActivityEngineAction.WAIT -> {
+                if (state.status == EngineStatus.STARTING || state.status == EngineStatus.STOPPING) {
+                    shownError = null
+                }
+            }
         }
     }
     private val connection = object : ServiceConnection {
@@ -118,6 +133,21 @@ class MainActivity : Activity() {
             .show()
     }
 
+    private fun showStopError() {
+        AlertDialog.Builder(this).setMessage(R.string.stop_error)
+            .setPositiveButton(android.R.string.ok, null)
+            .show()
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int, permissions: Array<out String>, grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == 1 && grantResults.firstOrNull() != PackageManager.PERMISSION_GRANTED) {
+            Toast.makeText(this, R.string.notification_denied, Toast.LENGTH_LONG).show()
+        }
+    }
+
     @Deprecated("Used for Android and TV back navigation")
     override fun onBackPressed() {
         if (webView.canGoBack()) {
@@ -125,7 +155,15 @@ class MainActivity : Activity() {
         } else {
             AlertDialog.Builder(this).setTitle(R.string.exit_title)
                 .setMessage(R.string.exit_message)
-                .setPositiveButton(R.string.exit) { _, _ -> finish() }
+                .setPositiveButton(R.string.stop_and_exit) { _, _ ->
+                    activityState.requestStop()
+                    try {
+                        LocalEngineService.requestStop(this)
+                    } catch (_: RuntimeException) {
+                        showStopError()
+                    }
+                }
+                .setNeutralButton(R.string.keep_running) { _, _ -> moveTaskToBack(true) }
                 .setNegativeButton(R.string.cancel, null)
                 .show()
         }
