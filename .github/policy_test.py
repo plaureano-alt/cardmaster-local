@@ -184,6 +184,44 @@ class PolicyTests(unittest.TestCase):
                 self.check(False)
                 path.unlink()
 
+    def test_apple_text_extensions_are_scanned_outside_mobile(self):
+        for suffix in (".swift", ".plist", ".entitlements", ".pbxproj"):
+            with self.subTest(suffix=suffix):
+                path = self.root / "desktop" / ("source" + suffix)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(MARKER)
+                self.check(False)
+                path.unlink()
+
+    def test_apple_build_outputs_skipped_but_sibling_sources_scanned(self):
+        for directory in ("mobile/apple/build", "mobile/apple/.build",
+                          "mobile/apple/DerivedData", "mobile/apple/Lib.xcframework",
+                          "desktop/Lib.xcframework"):
+            with self.subTest(directory=directory):
+                generated = self.root / directory / "nested" / "generated.swift"
+                generated.parent.mkdir(parents=True, exist_ok=True)
+                generated.write_text(MARKER)
+                self.check(True)
+                sibling = self.root / (directory + "-extra") / "source.swift"
+                sibling.parent.mkdir(parents=True, exist_ok=True)
+                sibling.write_text(MARKER)
+                self.check(False)
+                sibling.unlink()
+
+    def test_gitignore_skips_apple_build_outputs_not_sources(self):
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        ignore = Path(__file__).resolve().parents[1] / ".gitignore"
+        (self.root / ".gitignore").write_text(ignore.read_text())
+        for path in ("mobile/apple/build/a.swift", "mobile/apple/.build/a.swift",
+                     "mobile/apple/DerivedData/a.swift", "desktop/Lib.xcframework/a.swift"):
+            with self.subTest(path=path):
+                result = subprocess.run(["git", "check-ignore", "-q", path], cwd=self.root)
+                self.assertEqual(result.returncode, 0)
+        for path in ("mobile/apple/Sources/a.swift", "mobile/apple/build-extra/a.swift"):
+            with self.subTest(path=path):
+                result = subprocess.run(["git", "check-ignore", "-q", path], cwd=self.root)
+                self.assertEqual(result.returncode, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

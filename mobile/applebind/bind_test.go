@@ -1,0 +1,178 @@
+package applebind
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"cardmaster-local/localengine"
+)
+
+func TestAppleStartPortHealthStatusAndLANURLs(t *testing.T) {
+	original := startLocal
+	startLocal = func(cfg localengine.Config) (*localengine.Server, error) {
+		if cfg.LANAddresses != nil {
+			t.Fatal("Apple must use native interface discovery")
+		}
+		cfg.UpstreamOrigin = "http://127.0.0.1:1"
+		cfg.UpstreamWS = "ws://127.0.0.1:1/ws"
+		return localengine.Start(cfg)
+	}
+	t.Cleanup(func() { _ = Stop(); startLocal = original })
+	RefreshLAN()
+	if got := HealthStatus(); got != "dead" {
+		t.Fatalf("missing server = %q", got)
+	}
+	port, err := Start(t.TempDir(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if port <= 0 || Port() != port || HealthStatus() != "healthy" {
+		t.Fatalf("port = %d, current = %d, health = %s", port, Port(), HealthStatus())
+	}
+	RefreshLAN()
+	if LANURLsJSON() != "[]" || InstanceID() == "" || ActiveRooms() != 0 {
+		t.Fatalf("URLs = %s, instance = %q, rooms = %d", LANURLsJSON(), InstanceID(), ActiveRooms())
+	}
+	if _, err := Start(t.TempDir(), true); err == nil {
+		t.Fatal("starting twice succeeded")
+	}
+	if err := Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if Port() != 0 || InstanceID() != "" || ActiveRooms() != 0 || HealthStatus() != "dead" {
+		t.Fatal("stopped server remains visible")
+	}
+}
+
+func TestAppleBlockedSiblingAndStopRetry(t *testing.T) {
+	originalStart, originalClose := startLocal, closeLocal
+	startLocal = func(cfg localengine.Config) (*localengine.Server, error) {
+		cfg.UpstreamOrigin = "http://127.0.0.1:1"
+		cfg.UpstreamWS = "ws://127.0.0.1:1/ws"
+		return localengine.Start(cfg)
+	}
+	t.Cleanup(func() {
+		closeLocal = originalClose
+		_ = Stop()
+		startLocal = originalStart
+	})
+	port, err := Start(t.TempDir(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, err = fmt.Fprint(conn, "POST /api/local/tv-room HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 128\r\nExpect: 100-continue\r\n\r\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	line, err := bufio.NewReader(conn).ReadString('\n')
+	if err != nil || !strings.Contains(line, "100 Continue") {
+		t.Fatalf("request did not reach handler: %q (%v)", line, err)
+	}
+	if got := HealthStatus(); got != "healthy" {
+		t.Fatalf("blocked sibling health = %q", got)
+	}
+	closeLocal = func(s *localengine.Server, ctx context.Context) error {
+		short, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+		defer cancel()
+		return s.Close(short)
+	}
+	if err := Stop(); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Stop error = %v", err)
+	}
+	if len(draining) != 1 || HealthStatus() != "dead" {
+		t.Fatalf("draining = %d, health = %s", len(draining), HealthStatus())
+	}
+	_ = conn.Close()
+	closeLocal = originalClose
+	if err := Stop(); err != nil || len(draining) != 0 {
+		t.Fatalf("retry error = %v, draining = %d", err, len(draining))
+	}
+}
+
+func TestAppleHealthStatusDistinguishesTimeoutVsDead(t *testing.T) {
+	original := startLocal
+	startLocal = func(cfg localengine.Config) (*localengine.Server, error) {
+		cfg.UpstreamOrigin = "http://127.0.0.1:1"
+		cfg.UpstreamWS = "ws://127.0.0.1:1/ws"
+		return localengine.Start(cfg)
+	}
+	t.Cleanup(func() { _ = Stop(); startLocal = original })
+	port, err := Start(t.TempDir(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := server.CloseListenerForTest(); err != nil {
+		t.Fatal(err)
+	}
+	if got := HealthStatus(); got != "dead" {
+		t.Fatalf("closed listener = %q", got)
+	}
+	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	entered := make(chan string, 1)
+	stall := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		entered <- r.URL.Path
+		<-r.Context().Done()
+	})}
+	go func() { _ = stall.Serve(ln) }()
+	if got := HealthStatus(); got != "unknown" {
+		t.Fatalf("timed out listener = %q", got)
+	}
+	if path := <-entered; path != "/api/local/health" {
+		t.Fatalf("probe path = %q", path)
+	}
+	if server.Closed() || Port() != port {
+		t.Fatal("timeout disposed active server")
+	}
+	_ = stall.Close()
+}
+
+func TestAppleHealthRejectsReplacementListener(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		status     int
+	}{
+		{"different instance", `{"ok":true,"local_mode":true,"port":%d,"instance_id":"other"}`, http.StatusOK},
+		{"malformed", `{`, http.StatusOK},
+		{"non-200", ``, http.StatusServiceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			port, err := Start(t.TempDir(), true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = Stop() })
+			if err := server.CloseListenerForTest(); err != nil {
+				t.Fatal(err)
+			}
+			ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+			if err != nil {
+				t.Fatal(err)
+			}
+			impostor := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = fmt.Fprint(w, strings.ReplaceAll(tc.body, "%d", fmt.Sprint(port)))
+			})}
+			go func() { _ = impostor.Serve(ln) }()
+			defer impostor.Close()
+			if got := HealthStatus(); got != "dead" {
+				t.Fatalf("replacement health = %q", got)
+			}
+		})
+	}
+}

@@ -11,7 +11,8 @@ BLOCKED_PREFIXES = ("on" + "line-", "ac" + "counts", "account" + "-panel",
                     "bot-key" + "-manager", "endgame" + "-share", "rat" + "ing",
                     "storage" + "-status", "local" + "-fixture")
 MARKER_EXTENSIONS = {".go", ".mjs", ".html", ".css", ".json", ".svg",
-                     ".kt", ".kts", ".xml", ".properties"}
+                     ".kt", ".kts", ".xml", ".properties", ".swift",
+                     ".plist", ".entitlements", ".pbxproj"}
 ROOT_DIRECTORIES = {".git", ".github", "client", "cmd", "desktop", "localengine",
                     "locales", "mobile", "server"}
 
@@ -51,7 +52,8 @@ def verify(root):
 
     ignored = {Path(".git"), Path("desktop/target"), Path("desktop/binaries"),
                Path("desktop/icons/generated"), Path("desktop/gen"),
-               Path("mobile/android/.gradle")}
+               Path("mobile/android/.gradle"), Path("mobile/apple/build"),
+               Path("mobile/apple/.build"), Path("mobile/apple/DerivedData")}
 
     def fail_walk(exc):
         raise exc
@@ -64,6 +66,7 @@ def verify(root):
                 raise ValueError(f"linked mobile directory: {path}")
         dirs[:] = [name for name in dirs
                    if (base / name).relative_to(root) not in ignored
+                   and not name.lower().endswith(".xcframework")
                    and not (base.relative_to(root).parts[:2] == ("mobile", "android")
                             and name == "build")]
         for name in files:
