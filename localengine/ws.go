@@ -55,7 +55,6 @@ func (s *Server) serveWS(w http.ResponseWriter, r *http.Request) {
 			room.LockLobby()
 			state.watching.RemoveObserver(c)
 			if s.activeSession(room) == state.watching &&
-				state.watching.Phase() == live.PhaseLobby &&
 				state.watching.Observers() == 0 && !room.HasReturningOwner() {
 				s.retireRoomLocked(room)
 			}
@@ -241,10 +240,11 @@ func (s *Server) activeSession(room *hub.Room) *live.Session {
 
 // The caller holds the lobby fence, so a new occupation cannot race retirement.
 func (s *Server) retireIfUnowned(room *hub.Room) {
-	for i := 0; i < room.SeatCount(); i++ {
-		if room.SeatHasOwner(i) {
-			return
-		}
+	if room.HasReturningOwner() {
+		return
+	}
+	if sess := s.activeSession(room); sess != nil && sess.Observers() > 0 {
+		return
 	}
 	s.retireRoomLocked(room)
 }
@@ -263,6 +263,12 @@ func (s *Server) OnRoomEvent(code, eventType string, payload any) {
 		switch state.State {
 		case hub.SeatConnected:
 			_ = sess.ClaimSeat(state.Seat)
+		case hub.SeatDisconnected:
+			// A failed socket write can stop a running bot step; retry once
+			// the seat's transport has actually been detached.
+			if sess.HandIndex() >= 0 {
+				s.launch(func() { s.drive(sess) })
+			}
 		case hub.SeatBot, hub.SeatGone:
 			_ = sess.ReleaseSeat(state.Seat)
 		}
@@ -449,9 +455,6 @@ func (s *Server) observe(c *connection, room *hub.Room) {
 	_ = room.PublishRoom(func(info protocol.Room) error {
 		info.Names = sess.Names()
 		send(c.conn, info)
-		if sess.Phase() != live.PhaseLobby {
-			send(c.conn, sess.PublicState())
-		}
 		sess.AddObserver(c.conn)
 		c.watching = sess
 		return nil
@@ -503,7 +506,11 @@ func (s *Server) dispatchBound(c *connection, msg any) {
 			s.launch(func() { s.drive(sess) })
 		}
 	case *protocol.Leave:
-		err = c.room.Leave(c.seat)
+		if sess.Phase() == live.PhaseLobby && sess.Observers() > 0 {
+			err = c.room.LeaveKeepingRoom(c.seat)
+		} else {
+			err = c.room.Leave(c.seat)
+		}
 		if err == nil {
 			if c.room.SeatState(seat) == hub.SeatBot {
 				send(c.conn, protocol.SeatRescued{Seat: seat, Reason: protocol.RescueLeft})
@@ -549,14 +556,17 @@ func (s *Server) startRoomLocked(room *hub.Room, sess *live.Session, host int, f
 	}
 	sess.UseBotTiers(tiers)
 	_ = sess.SendRoom()
-	if err := sess.BeginRandom(); err != nil {
-		return err
+	err = sess.BeginRandom()
+	// A delivery error after the deal does not undo the started hand.
+	if err == nil || room.HandIndex() >= 0 {
+		s.launch(func() { s.drive(sess) })
 	}
-	s.launch(func() { s.drive(sess) })
-	return nil
+	return err
 }
 
 func (s *Server) drive(sess *live.Session) {
+	// Check retirement and shutdown between bot moves, not only between hands.
+	steps := 0
 	for s.ctx.Err() == nil {
 		if s.session(sess.Room().Code) != sess {
 			return
@@ -565,8 +575,19 @@ func (s *Server) drive(sess *live.Session) {
 			if err := sess.PlayNextHand(); err != nil {
 				return
 			}
+			steps = 0
 		}
-		if err := sess.Drive(); err != nil || sess.Phase() != live.PhaseHandEnd {
+		if err := sess.Step(); err != nil {
+			return
+		}
+		if sess.Phase() == live.PhaseHandEnd {
+			continue
+		}
+		if !sess.BotTurn() {
+			return
+		}
+		steps++
+		if steps >= live.MaxStepsPerHand {
 			return
 		}
 	}

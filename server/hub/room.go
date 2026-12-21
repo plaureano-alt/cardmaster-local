@@ -530,6 +530,16 @@ func (r *Room) DetachConnection(seat *Seat, conn *ws.Conn) {
 // seat whose token no longer resumes.  A room whose seats are all gone is
 // deleted (§2).
 func (r *Room) Leave(seat *Seat) error {
+	return r.leave(seat, false)
+}
+
+// LeaveKeepingRoom releases a seat without deleting an empty room. The caller
+// holds LockLobby and takes responsibility for retiring the room later.
+func (r *Room) LeaveKeepingRoom(seat *Seat) error {
+	return r.leave(seat, true)
+}
+
+func (r *Room) leave(seat *Seat, keepRoom bool) error {
 	r.mu.Lock()
 	s := r.resolveLocked(seat)
 	if s == nil {
@@ -571,7 +581,7 @@ func (r *Room) Leave(seat *Seat) error {
 	r.mu.Unlock()
 
 	r.apply(effects)
-	if allGone {
+	if allGone && !keepRoom {
 		r.hub.Delete(r.Code)
 	}
 	return nil

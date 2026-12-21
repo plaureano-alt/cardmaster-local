@@ -10,7 +10,8 @@ MARKER = "-".join(("online", "only")) + ":"
 BLOCKED_PREFIXES = ("on" + "line-", "ac" + "counts", "account" + "-panel",
                     "bot-key" + "-manager", "endgame" + "-share", "rat" + "ing",
                     "storage" + "-status", "local" + "-fixture")
-TEXT_EXTENSIONS = {".go", ".mjs", ".html", ".css", ".json", ".svg"}
+MARKER_EXTENSIONS = {".go", ".mjs", ".html", ".css", ".json", ".svg",
+                     ".kt", ".kts", ".xml", ".properties"}
 ROOT_DIRECTORIES = {".git", ".github", "client", "cmd", "desktop", "localengine",
                     "locales", "mobile", "server"}
 
@@ -75,7 +76,7 @@ def verify(root):
                     or (relative.parent == Path("mobile/android/gradle/wrapper")
                         and path.suffix.lower() == ".jar")):
                 continue
-            if mobile or path.suffix.lower() in TEXT_EXTENSIONS:
+            if mobile or path.suffix.lower() in MARKER_EXTENSIONS:
                 if path.is_symlink():
                     raise ValueError(f"linked text file: {path}")
                 data = path.read_bytes()

@@ -126,7 +126,9 @@ class PolicyTests(unittest.TestCase):
 
     def test_mobile_sources_are_scanned_but_build_outputs_are_not(self):
         for name in ("mobile/androidbind/bind.go", "mobile/android/app/src/config.json",
-                     "mobile/android/app/src/utility.py"):
+                     "mobile/android/app/src/utility.py", "mobile/android/app/src/Screen.kt",
+                     "mobile/android/build.gradle.kts", "mobile/android/app/src/layout.xml",
+                     "mobile/android/gradle.properties"):
             with self.subTest(name=name):
                 path = self.root / name
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -135,7 +137,9 @@ class PolicyTests(unittest.TestCase):
                 path.unlink()
         for name in ("mobile/android/.gradle/cache/source.go",
                      "mobile/android/build/generated.go",
-                     "mobile/android/app/build/generated.go"):
+                     "mobile/android/app/build/generated.go",
+                     "mobile/android/.gradle/cache/script.kts",
+                     "mobile/android/app/build/layout.xml"):
             with self.subTest(name=name):
                 path = self.root / name
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -159,6 +163,15 @@ class PolicyTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(MARKER)
         self.check(True)
+
+    def test_android_text_extensions_are_scanned_outside_mobile(self):
+        for suffix in (".kt", ".kts", ".xml", ".properties"):
+            with self.subTest(suffix=suffix):
+                path = self.root / "desktop" / ("source" + suffix)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(MARKER)
+                self.check(False)
+                path.unlink()
 
 
 if __name__ == "__main__":

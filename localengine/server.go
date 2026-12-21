@@ -376,7 +376,8 @@ func (s *Server) startTVRoom(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "room cannot start", http.StatusConflict)
 		return
 	}
-	if err := s.startRoomLocked(room, sess, -1, true); err != nil {
+	// Once dealt, a failed seated-socket delivery cannot undo the start.
+	if err := s.startRoomLocked(room, sess, -1, true); err != nil && room.HandIndex() < 0 {
 		http.Error(w, "room cannot start", http.StatusConflict)
 		return
 	}

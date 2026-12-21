@@ -167,3 +167,36 @@ func TestStartTableWithoutHostPreservesSeatedHumans(t *testing.T) {
 		})
 	}
 }
+
+func TestLeaveKeepingRoomReleasesSeatWithoutDeleting(t *testing.T) {
+	h := NewHub()
+	room, err := h.Create(protocol.GameKing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := room.ConfigureLobby(4, "", false, 0); err != nil {
+		t.Fatal(err)
+	}
+	seat, token, err := room.Join(4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	room.LockLobby()
+	err = room.LeaveKeepingRoom(seat)
+	room.UnlockLobby()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current, err := h.Room(room.Code); err != nil || current != room {
+		t.Fatalf("room lost: %v", err)
+	}
+	if room.SeatState(seat.Index) != SeatGone || room.SeatToken(seat.Index) != "" {
+		t.Fatal("seat was not released")
+	}
+	if _, err := room.Resume(token); err == nil {
+		t.Fatal("released seat remained resumable")
+	}
+	if _, _, err := room.Join(4); err != nil {
+		t.Fatalf("new join failed: %v", err)
+	}
+}

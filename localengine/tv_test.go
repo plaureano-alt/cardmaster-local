@@ -1,16 +1,85 @@
 package localengine
 
 import (
+	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"math/rand"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"cardmaster-local/server/hub"
+	"cardmaster-local/server/king"
+	"cardmaster-local/server/live"
+	"cardmaster-local/server/plugin"
+	"cardmaster-local/server/protocol"
 	"cardmaster-local/server/ws"
 )
+
+type gatedBotProvider struct {
+	entered chan struct{}
+	release chan struct{}
+	calls   atomic.Int32
+}
+
+type gatedBot struct {
+	plugin.BotPlayer
+	provider *gatedBotProvider
+}
+
+func (p *gatedBotProvider) NewBot(tier string, seed int64) (plugin.BotPlayer, error) {
+	bot, err := king.NewBotProvider().NewBot(tier, seed)
+	if err != nil {
+		return nil, err
+	}
+	return &gatedBot{BotPlayer: bot, provider: p}, nil
+}
+
+func (b *gatedBot) Decide(view, legal any) (map[string]any, error) {
+	if b.provider.calls.Add(1) == 1 {
+		close(b.provider.entered)
+		<-b.provider.release
+	}
+	return b.BotPlayer.Decide(view, legal)
+}
+
+type failStateConn struct {
+	net.Conn
+	failed chan struct{}
+}
+
+func (c *failStateConn) Write(data []byte) (int, error) {
+	if bytes.Contains(data, []byte(`"t":"state"`)) {
+		select {
+		case <-c.failed:
+		default:
+			close(c.failed)
+		}
+		_ = c.Conn.Close()
+		return 0, net.ErrClosed
+	}
+	return c.Conn.Write(data)
+}
+
+type failStateWriter struct {
+	http.ResponseWriter
+	failed chan struct{}
+}
+
+func (w failStateWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, rw, err := w.ResponseWriter.(http.Hijacker).Hijack()
+	if err != nil {
+		return nil, nil, err
+	}
+	fault := &failStateConn{Conn: conn, failed: w.failed}
+	return fault, bufio.NewReadWriter(rw.Reader, bufio.NewWriter(fault)), nil
+}
 
 func createTVRoom(t *testing.T, s *Server, game string) string {
 	t.Helper()
@@ -281,17 +350,237 @@ func TestTVObserverLeavingKeepsWaitingRoomWithDisconnectedOwner(t *testing.T) {
 	}
 }
 
-func TestTVObserverLeavingKeepsStartedBotRoom(t *testing.T) {
+func TestTVObserverLeavingRetiresStartedBotRoom(t *testing.T) {
 	s := startTestServer(t, Config{})
 	code := createTVRoom(t, s, "king")
 	tv := dialTest(t, s)
 	sendTest(t, tv, fmt.Sprintf(`{"v":0,"t":"observe","code":%q}`, code))
 	readUntil(t, tv, "room")
+	startTVRoom(t, s, code, http.StatusOK)
+	readUntil(t, tv, "hand_started")
+	if err := tv.Close(); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for s.activeRoomCount() != 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if count := s.activeRoomCount(); count != 0 {
+		t.Fatalf("started bot room remains: %d", count)
+	}
+	if _, err := s.hub.Room(code); err == nil {
+		t.Fatal("started bot room remains in hub")
+	}
+}
+
+func TestTVWaitingRoomSurvivesLastPhoneLeave(t *testing.T) {
+	s := startTestServer(t, Config{})
+	code := createTVRoom(t, s, "king")
+	tv := dialTest(t, s)
+	sendTest(t, tv, fmt.Sprintf(`{"v":0,"t":"observe","code":%q}`, code))
+	readUntil(t, tv, "room")
+	phone := dialTest(t, s)
+	sendTest(t, phone, fmt.Sprintf(`{"v":0,"t":"join","code":%q}`, code))
+	readUntil(t, phone, "seat_assigned")
+	sendTest(t, phone, `{"v":0,"t":"leave"}`)
+	room, err := s.hub.Room(code)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for room.SeatState(0) != hub.SeatGone && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	room.LockLobby()
+	room.UnlockLobby()
+	if _, err := s.hub.Room(code); err != nil || s.activeRoomCount() != 1 {
+		t.Fatalf("waiting TV room retired after phone left: %v", err)
+	}
+	next := dialTest(t, s)
+	sendTest(t, next, fmt.Sprintf(`{"v":0,"t":"join","code":%q}`, code))
+	readUntil(t, next, "seat_assigned")
+}
+
+// A room-list reply is a barrier: frames sent during observe precede it.
+func initialObserverFrames(t *testing.T, c *ws.Client, code string) []string {
+	t.Helper()
+	sendTest(t, c, fmt.Sprintf(`{"v":0,"t":"observe","code":%q}`, code))
+	sendTest(t, c, `{"v":0,"t":"room_list"}`)
+	done := make(chan []string, 1)
+	errs := make(chan error, 1)
+	go func() {
+		var kinds []string
+		for {
+			_, raw, err := c.ReadMessage()
+			if err != nil {
+				errs <- err
+				return
+			}
+			var frame struct {
+				Type string `json:"t"`
+			}
+			if err := json.Unmarshal(raw, &frame); err != nil {
+				errs <- err
+				return
+			}
+			if frame.Type == "rooms" {
+				done <- kinds
+				return
+			}
+			kinds = append(kinds, frame.Type)
+		}
+	}()
+	select {
+	case kinds := <-done:
+		return kinds
+	case err := <-errs:
+		t.Fatal(err)
+	case <-time.After(5 * time.Second):
+		_ = c.Close()
+		t.Fatal("timed out waiting for observer barrier")
+	}
+	return nil
+}
+
+func TestLateObserversRespectSnapshotOptIn(t *testing.T) {
+	for _, isTV := range []bool{false, true} {
+		t.Run(fmt.Sprintf("tv=%v", isTV), func(t *testing.T) {
+			s := startTestServer(t, Config{})
+			var code string
+			var host *ws.Client
+			if isTV {
+				code = createTVRoom(t, s, "king")
+			} else {
+				host = dialTest(t, s)
+				sendTest(t, host, `{"v":0,"t":"room_create","game":"king"}`)
+				readUntil(t, host, "seat_assigned")
+				code = readUntil(t, host, "room")["code"].(string)
+			}
+			players := 4
+			if host != nil {
+				players--
+			}
+			for i := 0; i < players; i++ {
+				phone := dialTest(t, s)
+				sendTest(t, phone, fmt.Sprintf(`{"v":0,"t":"join","code":%q}`, code))
+				readUntil(t, phone, "seat_assigned")
+			}
+			if isTV {
+				startTVRoom(t, s, code, http.StatusOK)
+			} else {
+				sendTest(t, host, `{"v":0,"t":"room_start"}`)
+				readUntil(t, host, "hand_started")
+			}
+			tv := dialTest(t, s)
+			kinds := initialObserverFrames(t, tv, code)
+			stateCount := 0
+			for _, kind := range kinds {
+				if kind == "state" {
+					stateCount++
+				}
+			}
+			want := 0
+			if isTV {
+				want = 1
+			}
+			if len(kinds) == 0 || kinds[0] != "room" || stateCount != want {
+				t.Fatalf("initial frames = %v, want room and %d states", kinds, want)
+			}
+		})
+	}
+}
+
+func TestStartRoomDrivesBotsAfterInitialSocketFailure(t *testing.T) {
+	s := startTestServer(t, Config{})
+	room, err := s.hub.Create("king")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := room.ConfigureLobby(live.Seats, "", false, 0); err != nil {
+		t.Fatal(err)
+	}
+	var seed int64 = 1
+	for rand.New(rand.NewSource(seed)).Intn(live.Seats) != 0 {
+		seed++
+	}
+	sess := live.NewWithSource(room, rand.NewSource(seed))
+	sess.DelegateRescueDrive()
+	s.mu.Lock()
+	s.sessions[room.Code] = sess
+	s.tvRooms[room.Code] = true
+	s.mu.Unlock()
+
+	accepted := make(chan *ws.Conn, 1)
+	hold := make(chan struct{})
+	failed := make(chan struct{})
+	peerServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := ws.Upgrade(failStateWriter{ResponseWriter: w, failed: failed}, r)
+		if err != nil {
+			return
+		}
+		accepted <- conn
+		<-hold
+	}))
+	t.Cleanup(func() { close(hold); peerServer.Close() })
+	peer, err := ws.Dial(peerServer.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = peer.Close() })
+	conn := <-accepted
+	seat, _, err := room.Join(live.Seats, conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/local/tv-room/"+room.Code+"/start", nil)
+	s.startTVRoom(reply, req)
+	if reply.Code != http.StatusOK || room.HandIndex() != 0 {
+		t.Fatalf("started room response=%d hand=%d", reply.Code, room.HandIndex())
+	}
+	select {
+	case <-failed:
+	default:
+		t.Fatal("initial state write was not the failure")
+	}
+	countPlays := func() int {
+		n := 0
+		for _, event := range sess.Events() {
+			if event.Type == protocol.TTrickPlayed {
+				n++
+			}
+		}
+		return n
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for countPlays() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if countPlays() == 0 {
+		t.Fatal("bot driver did not run after the failed initial write")
+	}
+	room.LockLobby()
+	room.DetachConnection(seat, conn)
+	room.UnlockLobby()
+	deadline = time.Now().Add(5 * time.Second)
+	for countPlays() < 3 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := countPlays(); got < 3 {
+		t.Fatalf("bot play stalled after disconnect: %d plays", got)
+	}
+}
+
+func TestBotDriverStopsWhenRoomRetires(t *testing.T) {
+	s := startTestServer(t, Config{})
+	code := createTVRoom(t, s, "king")
 	room, err := s.hub.Room(code)
 	if err != nil {
 		t.Fatal(err)
 	}
 	sess := s.session(code)
+	bots := &gatedBotProvider{entered: make(chan struct{}), release: make(chan struct{})}
+	sess.UseBotProvider(bots)
 	room.LockLobby()
 	err = room.StartTableWithoutHost(true)
 	if err == nil {
@@ -301,12 +590,26 @@ func TestTVObserverLeavingKeepsStartedBotRoom(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := tv.Close(); err != nil {
-		t.Fatal(err)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.drive(sess)
+	}()
+	select {
+	case <-bots.entered:
+	case <-time.After(5 * time.Second):
+		close(bots.release)
+		t.Fatal("bot did not start")
 	}
-	waitForTVObserverRemoval(t, s, code)
-	if _, err := s.hub.Room(code); err != nil || s.activeRoomCount() != 1 {
-		t.Fatalf("started bot room retired: %v", err)
+	s.retireRoom(code)
+	close(bots.release)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("retired room's driver did not stop")
+	}
+	if calls := bots.calls.Load(); calls != 1 {
+		t.Fatalf("driver made %d bot decisions after retirement began", calls)
 	}
 }
 
