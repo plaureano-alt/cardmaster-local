@@ -7,6 +7,12 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class LanAddressesTest {
+    private fun allowedWifi(trusted: Boolean = true, notRestricted: Boolean = true, notVpn: Boolean = true): Boolean =
+        LanAddresses.isAllowedCapabilities(
+            wifi = true, ethernet = false, bluetooth = false, cellular = false, vpn = false,
+            trusted = trusted, notRestricted = notRestricted, notVpn = notVpn
+        )
+
     @Test fun filtersDeduplicatesAndSortsIPv4() {
         val addresses = listOf("10.0.2.15", "127.0.0.1", "169.254.1.2", "::1",
             "0.0.0.0", "192.168.1.42", "10.0.2.15").map(InetAddress::getByName)
@@ -33,6 +39,14 @@ class LanAddressesTest {
         assertFalse(LanAddresses.isAllowedTransport(wifi = false, ethernet = true, bluetooth = false, cellular = false, vpn = true))
     }
 
+    @Test fun completeCapabilityCheckStillRejectsCellularAndVpnTransports() {
+        assertFalse(LanAddresses.isAllowedCapabilities(true, false, false, true, false, true, true, true))
+        assertFalse(LanAddresses.isAllowedCapabilities(true, false, false, false, true, true, true, true))
+        assertFalse(LanAddresses.isAllowedCapabilities(false, false, false, false, false, true, true, true))
+        assertTrue(LanAddresses.isAllowedCapabilities(false, true, false, false, false, true, true, true))
+        assertTrue(LanAddresses.isAllowedCapabilities(false, false, true, false, false, true, true, true))
+    }
+
     @Test fun vpnCapabilityChangeRemovesAndRestoresNetworkAddresses() {
         val tracker = LanNetworkTracker()
         tracker.finishSeed()
@@ -43,6 +57,32 @@ class LanAddressesTest {
         assertEquals("", tracker.csv())
         tracker.onCapabilitiesChanged(7L, LanAddresses.isAllowedTransport(true, false, false, false, false))
         assertEquals("192.168.1.7", tracker.csv())
+    }
+
+    @Test fun initialSeedRejectsUntrustedRestrictedAndVpnNetworks() {
+        val tracker = LanNetworkTracker()
+        tracker.seed(1L, allowedWifi(trusted = false), listOf("192.168.1.1"))
+        tracker.seed(2L, allowedWifi(notRestricted = false), listOf("192.168.1.2"))
+        tracker.seed(3L, allowedWifi(notVpn = false), listOf("192.168.1.3"))
+        tracker.seed(4L, allowedWifi(), listOf("192.168.1.4"))
+        tracker.finishSeed()
+        assertEquals("192.168.1.4", tracker.csv())
+    }
+
+    @Test fun capabilityChangesRemoveUntrustedRestrictedAndVpnNetworks() {
+        val tracker = LanNetworkTracker()
+        tracker.finishSeed()
+        tracker.onLinkPropertiesChanged(1L, listOf("192.168.1.7"))
+        tracker.onCapabilitiesChanged(1L, allowedWifi())
+        assertEquals("192.168.1.7", tracker.csv())
+        for (disallowed in listOf(
+            allowedWifi(trusted = false), allowedWifi(notRestricted = false), allowedWifi(notVpn = false)
+        )) {
+            tracker.onCapabilitiesChanged(1L, disallowed)
+            assertEquals("", tracker.csv())
+            tracker.onCapabilitiesChanged(1L, allowedWifi())
+            assertEquals("192.168.1.7", tracker.csv())
+        }
     }
 
     @Test fun callbacksCombineNetworksAndRespectLossAndCapabilityChanges() {

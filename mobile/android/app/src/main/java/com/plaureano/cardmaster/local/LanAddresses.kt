@@ -8,6 +8,11 @@ internal object LanAddresses {
         wifi: Boolean, ethernet: Boolean, bluetooth: Boolean, cellular: Boolean, vpn: Boolean
     ): Boolean = !cellular && !vpn && (wifi || ethernet || bluetooth)
 
+    fun isAllowedCapabilities(
+        wifi: Boolean, ethernet: Boolean, bluetooth: Boolean, cellular: Boolean, vpn: Boolean,
+        trusted: Boolean, notRestricted: Boolean, notVpn: Boolean
+    ): Boolean = trusted && notRestricted && notVpn && isAllowedTransport(wifi, ethernet, bluetooth, cellular, vpn)
+
     fun filterIpv4Addresses(addresses: Iterable<InetAddress>): List<String> =
         addresses.filterIsInstance<Inet4Address>()
             .filterNot { it.isLoopbackAddress || it.isLinkLocalAddress || it.isAnyLocalAddress }

@@ -128,12 +128,15 @@ class LocalEngineService : Service() {
         }
     }
 
-    private fun allowed(caps: NetworkCapabilities): Boolean = LanAddresses.isAllowedTransport(
+    private fun allowed(caps: NetworkCapabilities): Boolean = LanAddresses.isAllowedCapabilities(
         caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI),
         caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET),
         caps.hasTransport(NetworkCapabilities.TRANSPORT_BLUETOOTH),
         caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR),
-        caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN),
+        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_TRUSTED),
+        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED),
+        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
     )
 
     private fun addressesFrom(properties: LinkProperties?): List<String> =
