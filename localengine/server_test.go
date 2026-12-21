@@ -322,6 +322,122 @@ func TestLANSyncDiscoveryFailureKeepsOwnedListeners(t *testing.T) {
 	}
 }
 
+func TestLANSyncPartialInterfaceFailureKeepsOwnedListeners(t *testing.T) {
+	s := startTestServer(t, Config{Addr: ":0"})
+	s.lanMu.Lock()
+	owned := make(map[string]net.Listener, len(s.lanListeners))
+	for address, listener := range s.lanListeners {
+		owned[address] = listener
+	}
+	s.lanMu.Unlock()
+	if len(owned) == 0 {
+		t.Skip("no LAN listener available for interface simulation")
+	}
+
+	ifaces := []net.Interface{
+		{Name: "wifi", Flags: net.FlagUp},
+		{Name: "hotspot", Flags: net.FlagUp},
+	}
+	lookup := func(iface net.Interface) ([]net.Addr, error) {
+		if iface.Name == "hotspot" {
+			return nil, fmt.Errorf("synthetic address lookup failure")
+		}
+		return []net.Addr{&net.IPNet{IP: net.ParseIP("192.0.2.31"), Mask: net.CIDRMask(24, 32)}}, nil
+	}
+	s.lanMu.Lock()
+	s.lanIPsFn = func() ([]string, error) { return candidateLANAddressesFrom(ifaces, lookup) }
+	s.lanMu.Unlock()
+	if got := s.LANURLs(); len(got) != 0 {
+		t.Errorf("partial discovery advertised uncertain interfaces: %v", got)
+	}
+	s.lanMu.Lock()
+	for address, listener := range owned {
+		if s.lanListeners[address] != listener {
+			t.Errorf("partial lookup released listener for %s", address)
+		}
+	}
+	s.lanMu.Unlock()
+	for address := range owned {
+		other, err := net.Listen("tcp4", net.JoinHostPort(address, fmt.Sprint(s.Port())))
+		if err == nil {
+			_ = other.Close()
+			t.Errorf("partial lookup released live socket for %s", address)
+		}
+	}
+}
+
+func TestLANBackgroundBindsNewInterfaceWhileIdle(t *testing.T) {
+	s := startTestServer(t, Config{Addr: ":0", LANPollInterval: 20 * time.Millisecond})
+	s.lanMu.Lock()
+	var address string
+	for address = range s.lanListeners {
+		break
+	}
+	if address == "" {
+		s.lanMu.Unlock()
+		t.Skip("no LAN listener available for interface simulation")
+	}
+	s.lanIPsFn = func() ([]string, error) { return nil, nil }
+	if err := s.reconcileLANLocked(); err != nil {
+		s.lanMu.Unlock()
+		t.Fatal(err)
+	}
+	s.lanIPsFn = func() ([]string, error) { return []string{address}, nil }
+	s.lanMu.Unlock()
+
+	// Do not call LANURLs or an API endpoint: an idle server must bind on its own.
+	deadline := time.Now().Add(4 * time.Second)
+	for {
+		s.lanMu.Lock()
+		listener := s.lanListeners[address]
+		s.lanMu.Unlock()
+		if listener != nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("new interface was not bound in the background")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	other, err := net.Listen("tcp4", net.JoinHostPort(address, fmt.Sprint(s.Port())))
+	if err == nil {
+		_ = other.Close()
+		t.Fatal("background reconciliation did not exclusively bind the new interface")
+	}
+}
+
+func TestLANBackgroundStopsAtShutdown(t *testing.T) {
+	s := startTestServer(t, Config{Addr: ":0", LANPollInterval: 10 * time.Millisecond})
+	calls := make(chan struct{}, 16)
+	s.lanMu.Lock()
+	s.lanIPsFn = func() ([]string, error) {
+		select {
+		case calls <- struct{}{}:
+		default:
+		}
+		return nil, nil
+	}
+	s.lanMu.Unlock()
+	select {
+	case <-calls:
+	case <-time.After(2 * time.Second):
+		t.Fatal("background reconciliation never ran")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := s.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for len(calls) > 0 {
+		<-calls
+	}
+	select {
+	case <-calls:
+		t.Fatal("background reconciliation ran after shutdown")
+	case <-time.After(40 * time.Millisecond):
+	}
+}
+
 func TestLANSyncStopsAfterSyntheticPermissionDenial(t *testing.T) {
 	calls := 0
 	s := &Server{lanIPsFn: func() ([]string, error) {

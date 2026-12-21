@@ -56,7 +56,8 @@ class PolicyTests(unittest.TestCase):
 
     def test_rejects_test_files_and_fixture_directories(self):
         for name in ("test.mjs", "test-support.mjs", "run-suite-subset.mjs",
-                     "nested/demo.test.mjs", "nested/test-demo.mjs", "nested/fixtures/example"):
+                     "nested/demo.test.mjs", "nested/test-demo.mjs", "nested/fixtures/example",
+                     "test-bad.svg", "nested/demo.test.svg", "nested/demo.test.js.map"):
             with self.subTest(name=name):
                 path = self.root / "client" / name
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -95,7 +96,7 @@ class PolicyTests(unittest.TestCase):
 
     def test_rejects_markers_in_all_shipped_text(self):
         for name in ("client/shell.mjs", "server/king/engine.go", "locales/en.json",
-                     "client/help.html", "client/nested.css"):
+                     "client/help.html", "client/nested.css", "client/diagram.svg"):
             with self.subTest(name=name):
                 path = self.root / name
                 path.parent.mkdir(parents=True, exist_ok=True)

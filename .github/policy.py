@@ -10,7 +10,7 @@ MARKER = "-".join(("online", "only")) + ":"
 BLOCKED_PREFIXES = ("on" + "line-", "ac" + "counts", "account" + "-panel",
                     "bot-key" + "-manager", "endgame" + "-share", "rat" + "ing",
                     "storage" + "-status", "local" + "-fixture")
-TEXT_EXTENSIONS = {".go", ".mjs", ".html", ".css", ".json"}
+TEXT_EXTENSIONS = {".go", ".mjs", ".html", ".css", ".json", ".svg"}
 
 
 def verify(root):
@@ -39,7 +39,7 @@ def verify(root):
             raise ValueError(f"linked client entry: {path}")
         name = path.name.lower()
         if (name == "fixtures" or name in {"test.mjs", "test-support.mjs", "run-suite-subset.mjs"}
-                or name.endswith(".test.mjs") or (name.startswith("test-") and name.endswith(".mjs"))
+                or ".test." in name or name.startswith("test-")
                 or ("re" + "play") in name or name.startswith(BLOCKED_PREFIXES)):
             raise ValueError(f"excluded client entry: {path}")
 

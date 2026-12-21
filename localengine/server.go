@@ -23,11 +23,12 @@ import (
 )
 
 type Config struct {
-	Addr           string
-	LocalhostOnly  bool
-	CacheDir       string
-	UpstreamOrigin string
-	UpstreamWS     string
+	Addr            string
+	LocalhostOnly   bool
+	CacheDir        string
+	UpstreamOrigin  string
+	UpstreamWS      string
+	LANPollInterval time.Duration
 }
 
 type Server struct {
@@ -118,6 +119,9 @@ func Start(cfg Config) (*Server, error) {
 	if cfg.UpstreamWS == "" {
 		cfg.UpstreamWS = "wss://cardmaster.plaureano.com/ws"
 	}
+	if cfg.LANPollInterval <= 0 {
+		cfg.LANPollInterval = 3 * time.Second
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{cfg: cfg, listener: listener, ctx: ctx, cancel: cancel, hub: hub.NewHub(), sessions: map[string]*live.Session{}, sockets: map[*ws.Conn]bool{}, instanceID: hex.EncodeToString(identity[:])}
 	s.hub.SetListener(s)
@@ -169,6 +173,9 @@ func Start(cfg Config) (*Server, error) {
 		}
 	}
 	ready.Store(true)
+	if s.lanDynamic {
+		s.launch(s.pollLAN)
+	}
 	s.startHomeRefresh(false)
 	for _, game := range []string{"king", "sueca", "bridge"} {
 		s.startTopRefresh(game)
@@ -179,6 +186,23 @@ func Start(cfg Config) (*Server, error) {
 func (s *Server) Port() int { return s.listener.Addr().(*net.TCPAddr).Port }
 
 func (s *Server) InstanceID() string { return s.instanceID }
+
+func (s *Server) pollLAN() {
+	ticker := time.NewTicker(s.cfg.LANPollInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-ticker.C:
+			s.lanMu.Lock()
+			if !s.lanClosed {
+				_ = s.syncLANLocked()
+			}
+			s.lanMu.Unlock()
+		}
+	}
+}
 
 func (s *Server) verifyInstance() error {
 	client := &http.Client{

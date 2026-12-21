@@ -39,14 +39,9 @@ func (s *Server) LANURLs() []string {
 		return nil
 	}
 	if s.lanDynamic {
-		if err := s.reconcileLANLocked(); err != nil {
-			if s.lanLastError != err.Error() {
-				fmt.Fprintf(os.Stderr, "localengine: LAN interface sync unavailable: %v\n", err)
-				s.lanLastError = err.Error()
-			}
+		if err := s.syncLANLocked(); err != nil {
 			return nil
 		}
-		s.lanLastError = ""
 	}
 	var urls []string
 	listeners := make([]net.Listener, 0, len(s.lanListeners)+1)
@@ -62,6 +57,19 @@ func (s *Server) LANURLs() []string {
 	}
 	sort.Strings(urls)
 	return urls
+}
+
+// The caller holds lanMu.
+func (s *Server) syncLANLocked() error {
+	if err := s.reconcileLANLocked(); err != nil {
+		if s.lanLastError != err.Error() {
+			fmt.Fprintf(os.Stderr, "localengine: LAN interface sync unavailable: %v\n", err)
+			s.lanLastError = err.Error()
+		}
+		return err
+	}
+	s.lanLastError = ""
+	return nil
 }
 
 type lanListener struct {
@@ -128,12 +136,18 @@ func (s *Server) reconcileLANLocked() error {
 }
 
 func candidateLANAddresses() ([]string, error) {
-	var addresses []string
-	seen := make(map[string]bool)
 	ifaces, err := net.Interfaces()
 	if err != nil {
 		return nil, err
 	}
+	return candidateLANAddressesFrom(ifaces, func(iface net.Interface) ([]net.Addr, error) {
+		return iface.Addrs()
+	})
+}
+
+func candidateLANAddressesFrom(ifaces []net.Interface, interfaceAddrs func(net.Interface) ([]net.Addr, error)) ([]string, error) {
+	var addresses []string
+	seen := make(map[string]bool)
 	for _, iface := range ifaces {
 		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
 			continue
@@ -148,12 +162,9 @@ func candidateLANAddresses() ([]string, error) {
 		if skip {
 			continue
 		}
-		addrs, err := iface.Addrs()
+		addrs, err := interfaceAddrs(iface)
 		if err != nil {
-			if isPermissionError(err) {
-				return nil, err
-			}
-			continue
+			return nil, fmt.Errorf("interface %s: %w", iface.Name, err)
 		}
 		for _, addr := range addrs {
 			ip, _, err := net.ParseCIDR(addr.String())
