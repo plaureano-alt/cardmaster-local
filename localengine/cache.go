@@ -1,0 +1,270 @@
+package localengine
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"image"
+	"image/jpeg"
+	_ "image/png"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+
+	"cardmaster-local/server/protocol"
+)
+
+const cacheLimit = 2 * 1024 * 1024
+
+type cacheData struct {
+	HomeEN   json.RawMessage                 `json:"home_en"`
+	HomePT   json.RawMessage                 `json:"home_pt"`
+	Top10    map[string]protocol.Leaderboard `json:"top10"`
+	CachedAt string                          `json:"cached_at"`
+}
+
+var assetPattern = regexp.MustCompile(`^[a-f0-9]{64}\.(png|jpg|jpeg|webp|svg)$`)
+
+func validAssetName(name string) bool { return assetPattern.MatchString(name) }
+
+func (s *Server) loadCache() error {
+	cachePath := filepath.Join(s.cfg.CacheDir, "cache.json")
+	var data []byte
+	info, err := os.Lstat(cachePath)
+	if err == nil {
+		if !info.Mode().IsRegular() || info.Size() >= cacheLimit {
+			return fmt.Errorf("invalid cache file")
+		}
+		data, err = os.ReadFile(cachePath)
+		if err != nil {
+			return err
+		}
+		if len(data) >= cacheLimit {
+			return fmt.Errorf("cache file too large")
+		}
+		_ = json.Unmarshal(data, &s.cache)
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	if s.cache.Top10 == nil {
+		s.cache.Top10 = map[string]protocol.Leaderboard{}
+	}
+	entries, err := os.ReadDir(filepath.Join(s.cfg.CacheDir, "assets"))
+	if err != nil {
+		return err
+	}
+	type candidate struct {
+		name string
+		size int64
+		mod  time.Time
+	}
+	var total = int64(len(data))
+	var files []candidate
+	for _, entry := range entries {
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("invalid asset entry")
+		}
+		total += info.Size()
+		files = append(files, candidate{entry.Name(), info.Size(), info.ModTime()})
+	}
+	if total < cacheLimit {
+		return nil
+	}
+	var content any
+	if len(data) > 0 && json.Unmarshal(data, &content) != nil {
+		return fmt.Errorf("invalid cache data")
+	}
+	referenced := map[string]bool{}
+	collectAssetRefs(content, referenced)
+	sort.Slice(files, func(i, j int) bool {
+		if files[i].mod.Equal(files[j].mod) {
+			return files[i].name < files[j].name
+		}
+		return files[i].mod.Before(files[j].mod)
+	})
+	var remove []candidate
+	for _, file := range files {
+		if total < cacheLimit {
+			break
+		}
+		if !referenced[file.name] {
+			remove = append(remove, file)
+			total -= file.size
+		}
+	}
+	if total >= cacheLimit {
+		return fmt.Errorf("referenced cache exceeds limit")
+	}
+	for _, file := range remove {
+		if err := os.Remove(filepath.Join(s.cfg.CacheDir, "assets", file.name)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func collectAssetRefs(value any, referenced map[string]bool) {
+	switch v := value.(type) {
+	case map[string]any:
+		for _, item := range v {
+			collectAssetRefs(item, referenced)
+		}
+	case []any:
+		for _, item := range v {
+			collectAssetRefs(item, referenced)
+		}
+	case string:
+		const prefix = "/magazine-asset/"
+		if strings.HasPrefix(v, prefix) && validAssetName(strings.TrimPrefix(v, prefix)) {
+			referenced[strings.TrimPrefix(v, prefix)] = true
+		}
+	}
+}
+
+func atomicWrite(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if filepath.Base(dir) == "assets" {
+		dir = filepath.Dir(dir)
+	}
+	f, err := os.CreateTemp(dir, ".cache-*")
+	if err != nil {
+		return err
+	}
+	name := f.Name()
+	defer os.Remove(name)
+	if err = f.Chmod(0600); err == nil {
+		_, err = f.Write(data)
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(name, path)
+}
+
+func thumbnail(raw []byte) ([]byte, error) {
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(raw))
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || int64(cfg.Width)*int64(cfg.Height) > 16000000 {
+		return nil, fmt.Errorf("invalid image")
+	}
+	img, _, err := image.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	w, h := cfg.Width, cfg.Height
+	if w > 480 {
+		h = h * 480 / w
+		w = 480
+	}
+	if h < 1 {
+		h = 1
+	}
+	if h > 16000 {
+		return nil, fmt.Errorf("image too tall")
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, w, h))
+	b := img.Bounds()
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			dst.Set(x, y, img.At(b.Min.X+x*cfg.Width/w, b.Min.Y+y*cfg.Height/h))
+		}
+	}
+	var out bytes.Buffer
+	if err := jpeg.Encode(&out, dst, &jpeg.Options{Quality: 72}); err != nil {
+		return nil, err
+	}
+	return out.Bytes(), nil
+}
+
+func (s *Server) fetch(path string, limit int64) ([]byte, error) {
+	req, err := http.NewRequestWithContext(s.ctx, http.MethodGet, strings.TrimRight(s.cfg.UpstreamOrigin, "/")+path, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := (&http.Client{Timeout: 3 * time.Second}).Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("upstream status %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil || int64(len(data)) > limit {
+		return nil, fmt.Errorf("upstream content unavailable")
+	}
+	return data, nil
+}
+
+func (s *Server) rewriteImages(value any, found map[string]string, assets map[string][]byte) any {
+	switch v := value.(type) {
+	case map[string]any:
+		for key, item := range v {
+			v[key] = s.rewriteImages(item, found, assets)
+		}
+	case []any:
+		for i, item := range v {
+			v[i] = s.rewriteImages(item, found, assets)
+		}
+	case string:
+		const prefix = "/magazine-asset/"
+		if !strings.HasPrefix(v, prefix) || !validAssetName(strings.TrimPrefix(v, prefix)) {
+			return v
+		}
+		if result, ok := found[v]; ok {
+			return result
+		}
+		found[v] = ""
+		raw, err := s.fetch(v, 10*1024*1024)
+		if err != nil {
+			return ""
+		}
+		jpg, err := thumbnail(raw)
+		if err != nil {
+			return ""
+		}
+		sum := sha256.Sum256(jpg)
+		name := hex.EncodeToString(sum[:]) + ".jpg"
+		assets[name] = jpg
+		found[v] = prefix + name
+		return found[v]
+	}
+	return value
+}
+
+func replaceAsset(value any, name string) {
+	switch v := value.(type) {
+	case map[string]any:
+		for k, item := range v {
+			if text, ok := item.(string); ok && text == "/magazine-asset/"+name {
+				v[k] = ""
+			} else {
+				replaceAsset(item, name)
+			}
+		}
+	case []any:
+		for i, item := range v {
+			if text, ok := item.(string); ok && text == "/magazine-asset/"+name {
+				v[i] = ""
+			} else {
+				replaceAsset(item, name)
+			}
+		}
+	}
+}

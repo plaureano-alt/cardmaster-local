@@ -1,0 +1,218 @@
+package localengine
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"sync"
+	"syscall"
+
+	web "cardmaster-local"
+	"cardmaster-local/server/hub"
+	"cardmaster-local/server/live"
+	"cardmaster-local/server/ws"
+)
+
+type Config struct {
+	Addr           string
+	LocalhostOnly  bool
+	CacheDir       string
+	UpstreamOrigin string
+	UpstreamWS     string
+}
+
+type Server struct {
+	cfg        Config
+	listener   net.Listener
+	http       *http.Server
+	cancel     context.CancelFunc
+	ctx        context.Context
+	hub        *hub.Hub
+	mu         sync.Mutex
+	closed     bool
+	bg         sync.WaitGroup
+	sessions   map[string]*live.Session
+	sockets    map[*ws.Conn]bool
+	cacheMu    sync.RWMutex
+	cache      cacheData
+	refresh    sync.Mutex
+	topRefresh sync.Mutex
+}
+
+func Start(cfg Config) (*Server, error) {
+	if cfg.Addr == "" {
+		cfg.Addr = "0.0.0.0:8765"
+	}
+	host, port, err := net.SplitHostPort(cfg.Addr)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.LocalhostOnly {
+		host = "127.0.0.1"
+	}
+	listener, err := net.Listen("tcp", net.JoinHostPort(host, port))
+	if errors.Is(err, syscall.EADDRINUSE) {
+		listener, err = net.Listen("tcp", net.JoinHostPort(host, "0"))
+	}
+	if err != nil {
+		return nil, err
+	}
+	if cfg.CacheDir == "" {
+		base, e := os.UserCacheDir()
+		if e != nil {
+			listener.Close()
+			return nil, e
+		}
+		cfg.CacheDir = filepath.Join(base, "cardmaster-local")
+	}
+	if err := os.MkdirAll(filepath.Join(cfg.CacheDir, "assets"), 0700); err != nil {
+		listener.Close()
+		return nil, err
+	}
+	if info, err := os.Lstat(filepath.Join(cfg.CacheDir, "assets")); err != nil || !info.IsDir() {
+		listener.Close()
+		return nil, errors.New("invalid asset directory")
+	}
+	if cfg.UpstreamOrigin == "" {
+		cfg.UpstreamOrigin = "https://cardmaster.plaureano.com"
+	}
+	if cfg.UpstreamWS == "" {
+		cfg.UpstreamWS = "wss://cardmaster.plaureano.com/ws"
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	s := &Server{cfg: cfg, listener: listener, ctx: ctx, cancel: cancel, hub: hub.NewHub(), sessions: map[string]*live.Session{}, sockets: map[*ws.Conn]bool{}}
+	s.hub.SetListener(s)
+	if err := s.loadCache(); err != nil {
+		cancel()
+		listener.Close()
+		return nil, err
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/local/status", s.status)
+	mux.HandleFunc("/api/home", s.home)
+	mux.HandleFunc("/magazine-asset/", s.asset)
+	mux.HandleFunc("/ws", s.serveWS)
+	mux.Handle("/locales/", http.StripPrefix("/locales/", http.FileServer(http.FS(web.LocalesFS))))
+	mux.Handle("/", http.FileServer(http.FS(web.WebFS)))
+	s.http = &http.Server{Handler: mux}
+	go func() { _ = s.http.Serve(listener) }()
+	s.launch(s.refreshHome)
+	return s, nil
+}
+
+func (s *Server) Port() int { return s.listener.Addr().(*net.TCPAddr).Port }
+
+func (s *Server) Close(ctx context.Context) error {
+	s.cancel()
+	s.mu.Lock()
+	s.closed = true
+	for c := range s.sockets {
+		_ = c.Close()
+	}
+	s.mu.Unlock()
+	err := s.http.Shutdown(ctx)
+	for _, code := range s.hub.Codes() {
+		_ = s.hub.Delete(code)
+	}
+	done := make(chan struct{})
+	go func() {
+		s.bg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		if err == nil {
+			err = ctx.Err()
+		}
+	}
+	return err
+}
+
+func (s *Server) launch(fn func()) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	s.bg.Add(1)
+	s.mu.Unlock()
+	go func() {
+		defer s.bg.Done()
+		fn()
+	}()
+}
+
+func (s *Server) status(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, map[string]any{"local_mode": true, "port": s.Port(), "lan_urls": s.LANURLs()})
+}
+
+func writeJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func (s *Server) home(w http.ResponseWriter, r *http.Request) {
+	lang := r.URL.Query().Get("lang")
+	s.cacheMu.RLock()
+	raw := s.cache.HomeEN
+	if lang == "pt" {
+		raw = s.cache.HomePT
+	}
+	var home map[string]any
+	_ = json.Unmarshal(raw, &home)
+	if home == nil {
+		home = map[string]any{}
+	}
+	home["cached_at"] = s.cache.CachedAt
+	s.cacheMu.RUnlock()
+	home["local_mode"] = true
+	home["lan_urls"] = s.LANURLs()
+	for _, key := range []string{"manuals", "clippings", "meet_players"} {
+		if _, ok := home[key]; !ok {
+			home[key] = []any{}
+		}
+	}
+	if _, ok := home["clippings_by_game"]; !ok {
+		home["clippings_by_game"] = map[string]any{}
+	}
+	if _, ok := home["portraits"]; !ok {
+		home["portraits"] = map[string]any{}
+	}
+	writeJSON(w, home)
+}
+
+func (s *Server) asset(w http.ResponseWriter, r *http.Request) {
+	name := filepath.Base(r.URL.Path)
+	if r.URL.Path != "/magazine-asset/"+name || !validAssetName(name) {
+		http.NotFound(w, r)
+		return
+	}
+	s.cacheMu.RLock()
+	defer s.cacheMu.RUnlock()
+	path := filepath.Join(s.cfg.CacheDir, "assets", name)
+	before, err := os.Lstat(path)
+	if err != nil || !before.Mode().IsRegular() {
+		http.NotFound(w, r)
+		return
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	defer f.Close()
+	after, err := f.Stat()
+	if err != nil || !after.Mode().IsRegular() || !os.SameFile(before, after) {
+		http.NotFound(w, r)
+		return
+	}
+	http.ServeContent(w, r, name, after.ModTime(), f)
+}
+
+func portString(port int) string { return strconv.Itoa(port) }
