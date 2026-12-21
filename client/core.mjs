@@ -16,6 +16,7 @@
 // plain node: `node client/test.mjs`.
 
 import { EXTRA_RECOGNIZED_TYPES, EXTRA_PENDING_TYPES, handleClientExtraMessage, attachClientExtraMethods } from './local-features.mjs';
+import { parseRoomCode } from './room-code.mjs';
 
 /** Default locale when the platform language is undetectable (i18n I4). */
 export const FALLBACK_LOCALE = 'en';
@@ -970,6 +971,7 @@ export class ProtocolClient {
     this.seat = null;
     /** @type {string|null} the seat credential (§2) */
     this.token = null;
+    this.watching = false;
     /** @type {Record<string, unknown>|null} last `state` authority snapshot */
     this.lastState = null;
     /** @type {Record<string, unknown>|null} last `error` message */
@@ -1184,7 +1186,7 @@ export class ProtocolClient {
     }
     if (!this.open || !this.sock || typeof this.sock.send !== 'function') {
       if (this.sock && (this.sock.readyState === undefined || this.sock.readyState === 0)
-          && ['create', 'room_create', 'join', 'resume', ...EXTRA_PENDING_TYPES].includes(String(env.t))) this.pending = env;
+          && ['create', 'room_create', 'join', 'observe', 'resume', ...EXTRA_PENDING_TYPES].includes(String(env.t))) this.pending = env;
       else this.emit('send_failed', { t: env.t });
       return false;
     }
@@ -1335,6 +1337,8 @@ export class ProtocolClient {
           this.setState(STATES.PLAYING);
         } else if (phase === 'lobby' && this.seat !== null) {
           this.setState(STATES.SEAT);
+        } else if (phase === 'lobby' && this.watching) {
+          this.setState(STATES.LOBBY);
         }
         break;
       }
@@ -1428,7 +1432,7 @@ export class ProtocolClient {
   request(msg, from, what) {
     this.require(from, what);
     const env = { v: 0, ...msg };
-    if (!this.send(env) && !(['create', 'room_create', 'join', 'resume', ...EXTRA_PENDING_TYPES].includes(what) && this.pending)) {
+    if (!this.send(env) && !(['create', 'room_create', 'join', 'observe', 'resume', ...EXTRA_PENDING_TYPES].includes(what) && this.pending)) {
       throw new Error(`${what}: transport is not open`);
     }
     return env;
@@ -1480,6 +1484,16 @@ export class ProtocolClient {
       [STATES.DISCONNECTED, STATES.LOBBY],
       'join',
     );
+  }
+
+  /** Observe a room without taking a seat. */
+  observe(code) {
+    const normalized = parseRoomCode(code);
+    if (!normalized) throw new Error('observe: room code required');
+    this.pending = null;
+    this.request({ t: 'observe', code: normalized }, [STATES.DISCONNECTED, STATES.LOBBY], 'observe');
+    this.watching = true;
+    return true;
   }
 
   /**

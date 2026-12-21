@@ -258,6 +258,7 @@
   "err.bad_code": "Esse código de mesa não é válido",
   "err.bad_name": "Esse nome de mesa está vazio ou é demasiado longo",
   "err.bad_origin": "A origem da página não corresponde à da conta",
+  "err.generic": "Ocorreu um erro. Tente novamente.",
   "err.google_unavailable": "A entrada com Google não está disponível",
   "err.invalid_nick": "Esse nome não é válido",
   "err.invalid_request": "Esse pedido de entrada não é válido",
@@ -500,5 +501,8 @@
   "loc.qr_title": "Leia para entrar",
   "loc.cached_at": "Guardado em: {time}",
   "loc.lan_interface": "Endereço de rede",
-  "loc.retry_lan": "Tentar novamente o endereço LAN"
+  "loc.retry_lan": "Tentar novamente o endereço LAN",
+  "loc.tv_mode_btn": "Mesa na TV",
+  "loc.tv_mode_hint": "Escolha um jogo e convide jogadores a entrar pelos telemóveis.",
+  "loc.tv_start_game": "Iniciar jogo"
 }
