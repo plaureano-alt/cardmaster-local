@@ -17,7 +17,10 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf
       - run: go test ./...
       - run: go vet ./...
-      - run: "! grep -q '^require' go.mod"
+      - name: Check structural policy
+        run: |
+          python3 .github/test_policy.py
+          python3 .github/policy.py
       - run: mkdir -p desktop/binaries && go build -o desktop/binaries/locald-x86_64-unknown-linux-gnu ./cmd/locald
       - run: cargo install tauri-cli --version 2.12.6 --locked
       - name: Generate icons and verify desktop

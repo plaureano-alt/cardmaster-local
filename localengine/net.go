@@ -8,6 +8,10 @@ import (
 
 func (s *Server) URL() string {
 	addr := s.listener.Addr().(*net.TCPAddr)
+	return urlForAddress(addr)
+}
+
+func urlForAddress(addr *net.TCPAddr) string {
 	ip := addr.IP
 	if ip.IsUnspecified() {
 		if ip.To4() != nil {
@@ -25,14 +29,25 @@ func (s *Server) URL() string {
 }
 
 func (s *Server) LANURLs() []string {
-	ip := s.listener.Addr().(*net.TCPAddr).IP
-	if s.cfg.LocalhostOnly || ip.IsLoopback() || ip.To4() == nil {
+	if s.cfg.LocalhostOnly {
 		return nil
 	}
-	urls := []string{}
+	var urls []string
+	for _, ln := range append([]net.Listener{s.listener}, s.lanListeners...) {
+		addr := ln.Addr().(*net.TCPAddr)
+		if !addr.IP.IsLoopback() && !addr.IP.IsUnspecified() {
+			urls = append(urls, urlForAddress(addr))
+		}
+	}
+	return urls
+}
+
+func candidateLANAddresses() ([]string, error) {
+	var addresses []string
+	seen := make(map[string]bool)
 	ifaces, err := net.Interfaces()
 	if err != nil {
-		return urls
+		return nil, err
 	}
 	for _, iface := range ifaces {
 		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
@@ -50,6 +65,9 @@ func (s *Server) LANURLs() []string {
 		}
 		addrs, err := iface.Addrs()
 		if err != nil {
+			if isPermissionError(err) {
+				return nil, err
+			}
 			continue
 		}
 		for _, addr := range addrs {
@@ -57,8 +75,12 @@ func (s *Server) LANURLs() []string {
 			if err != nil || ip.To4() == nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() {
 				continue
 			}
-			urls = append(urls, "http://"+net.JoinHostPort(ip.String(), portString(s.Port())))
+			address := ip.String()
+			if !seen[address] {
+				seen[address] = true
+				addresses = append(addresses, address)
+			}
 		}
 	}
-	return urls
+	return addresses, nil
 }

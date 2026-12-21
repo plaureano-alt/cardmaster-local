@@ -152,6 +152,116 @@ func TestWildcardAvoidsOccupiedLoopback(t *testing.T) {
 	}
 }
 
+func TestWildcardLoopbackPortIsExclusivelyOwned(t *testing.T) {
+	for _, host := range []string{"", "0.0.0.0"} {
+		t.Run("host="+host, func(t *testing.T) {
+			occupied, err := net.Listen("tcp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer occupied.Close()
+			port := occupied.Addr().(*net.TCPAddr).Port
+			s := startTestServer(t, Config{Addr: net.JoinHostPort(host, fmt.Sprint(port))})
+			if s.Port() == port {
+				t.Fatalf("failed to avoid occupied port %d", port)
+			}
+			addr := net.JoinHostPort("127.0.0.1", fmt.Sprint(s.Port()))
+			other, err := net.Listen("tcp", addr)
+			if err == nil {
+				_ = other.Close()
+				t.Fatalf("another listener acquired %s", addr)
+			}
+		})
+	}
+}
+
+func TestAdvertisedLANAddressesAreBound(t *testing.T) {
+	s := startTestServer(t, Config{Addr: ":0"})
+	urls := s.LANURLs()
+	if len(urls) == 0 {
+		t.Skip("no LAN listeners available")
+	}
+	for _, raw := range urls {
+		addr := strings.TrimPrefix(raw, "http://")
+		other, err := net.Listen("tcp4", addr)
+		if err == nil {
+			_ = other.Close()
+			t.Fatalf("advertised address was not exclusively bound: %s", addr)
+		}
+	}
+}
+
+func TestBusyLANAddressIsNotAdvertised(t *testing.T) {
+	addresses, err := candidateLANAddresses()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(addresses) == 0 {
+		t.Skip("no LAN interfaces available")
+	}
+	blocker, err := net.Listen("tcp4", net.JoinHostPort(addresses[0], "0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blocker.Close()
+	port := blocker.Addr().(*net.TCPAddr).Port
+	s := startTestServer(t, Config{Addr: fmt.Sprintf(":%d", port)})
+	if s.Port() != port {
+		t.Fatalf("unexpected loopback fallback: %d, want %d", s.Port(), port)
+	}
+	blocked := "http://" + net.JoinHostPort(addresses[0], fmt.Sprint(port))
+	for _, advertised := range s.LANURLs() {
+		if advertised == blocked {
+			t.Fatalf("advertised occupied LAN address: %s", blocked)
+		}
+	}
+}
+
+func TestCloseReleasesLANListeners(t *testing.T) {
+	s := startTestServer(t, Config{Addr: ":0"})
+	urls := s.LANURLs()
+	if len(urls) == 0 {
+		t.Skip("no LAN listeners available")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := s.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, raw := range urls {
+		addr := strings.TrimPrefix(raw, "http://")
+		ln, err := net.Listen("tcp4", addr)
+		if err != nil {
+			t.Fatalf("LAN listener not released at %s: %v", addr, err)
+		}
+		_ = ln.Close()
+	}
+}
+
+func TestCloseAfterServingDoesNotReturnClosedListenerError(t *testing.T) {
+	cache := t.TempDir()
+	for i := 0; i < 50; i++ {
+		s, err := Start(Config{
+			Addr: "127.0.0.1:0", CacheDir: cache,
+			UpstreamOrigin: "http://127.0.0.1:1", UpstreamWS: "ws://127.0.0.1:1/ws",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.Get(s.URL() + "/api/local/status")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		err = s.Close(ctx)
+		cancel()
+		if err != nil {
+			t.Fatalf("iteration %d: close: %v", i, err)
+		}
+	}
+}
+
 func TestVerifyInstanceRequiresMatchingStatus(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -239,6 +349,31 @@ func TestIPv6OnlyWildcardDoesNotAdvertiseIPv4LAN(t *testing.T) {
 	}
 }
 
+func TestLocalhostOnlyIPv6Wildcard(t *testing.T) {
+	ln, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("IPv6 unavailable: %v", err)
+	}
+	_ = ln.Close()
+	s := startTestServer(t, Config{Addr: "[::]:0", LocalhostOnly: true})
+	if got := s.URL(); got != fmt.Sprintf("http://[::1]:%d", s.Port()) {
+		t.Fatalf("unexpected local URL: %s", got)
+	}
+	if len(s.LANURLs()) != 0 {
+		t.Fatalf("local listener advertised LAN addresses: %v", s.LANURLs())
+	}
+}
+
+func TestLocalhostOnlyRejectsExplicitNonLoopback(t *testing.T) {
+	s, err := Start(Config{Addr: "192.0.2.25:0", LocalhostOnly: true, CacheDir: t.TempDir()})
+	if err == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = s.Close(ctx)
+		t.Fatal("non-loopback address accepted in local-only mode")
+	}
+}
+
 type addressOnlyListener struct {
 	net.Listener
 	address net.Addr
@@ -252,6 +387,9 @@ func TestURLRetainsExplicitNonLoopbackAddress(t *testing.T) {
 	}}
 	if got := s.URL(); got != "http://192.0.2.25:4321" {
 		t.Fatalf("unexpected URL: %s", got)
+	}
+	if urls := s.LANURLs(); len(urls) != 1 || urls[0] != "http://192.0.2.25:4321" {
+		t.Fatalf("advertised addresses do not match explicit listener: %v", urls)
 	}
 }
 

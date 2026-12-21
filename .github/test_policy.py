@@ -1,0 +1,78 @@
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+CHECK = Path(__file__).with_name("policy.py")
+PACKAGES = ("bridge", "gamestage", "hub", "king", "live", "plugin", "protocol", "sueca", "ws")
+MARKER = "-".join(("online", "only")) + ":"
+
+
+class PolicyTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        for name in PACKAGES:
+            (self.root / "server" / name).mkdir(parents=True)
+        (self.root / "client").mkdir()
+        for name in ("local-features.mjs", "index.html", "icon.svg", "styles.css"):
+            (self.root / "client" / name).write_text("ok", encoding="utf-8")
+        (self.root / "go.mod").write_text("module sample\n\ngo 1.21\n", encoding="utf-8")
+
+    def check(self, allowed):
+        result = subprocess.run([sys.executable, str(CHECK), str(self.root)], capture_output=True, text=True)
+        self.assertEqual(result.returncode == 0, allowed, result.stdout + result.stderr)
+
+    def test_valid_tree(self):
+        self.check(True)
+
+    def test_rejects_unlisted_and_missing_server_entries(self):
+        (self.root / "server" / "extra").mkdir()
+        self.check(False)
+        (self.root / "server" / "extra").rmdir()
+        (self.root / "server" / "king").rmdir()
+        self.check(False)
+
+    def test_rejects_indented_dependency_directives(self):
+        (self.root / "go.mod").write_text("module sample\n  require example.test/name v1.0.0\n")
+        self.check(False)
+
+    def test_rejects_missing_required_client_file(self):
+        (self.root / "client" / "icon.svg").unlink()
+        self.check(False)
+
+    def test_rejects_linked_roots(self):
+        for name in ("client", "server"):
+            with self.subTest(name=name):
+                source = self.root / name
+                saved = self.root / (name + "-saved")
+                source.rename(saved)
+                source.symlink_to(saved, target_is_directory=True)
+                self.check(False)
+                source.unlink()
+                saved.rename(source)
+
+    def test_rejects_test_files_and_fixture_directories(self):
+        for name in ("nested/demo.test.mjs", "nested/test-demo.mjs", "nested/fixtures/example"):
+            with self.subTest(name=name):
+                path = self.root / "client" / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("ok")
+                self.check(False)
+                path.unlink()
+                if path.parent.name == "fixtures":
+                    path.parent.rmdir()
+
+    def test_rejects_markers_in_either_surface(self):
+        for name in ("index.html", "styles.css"):
+            with self.subTest(name=name):
+                path = self.root / "client" / name
+                path.write_text(MARKER)
+                self.check(False)
+                path.write_text("ok")
+
+
+if __name__ == "__main__":
+    unittest.main()

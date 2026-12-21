@@ -14,7 +14,6 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	web "cardmaster-local"
@@ -32,53 +31,61 @@ type Config struct {
 }
 
 type Server struct {
-	cfg        Config
-	listener   net.Listener
-	http       *http.Server
-	cancel     context.CancelFunc
-	ctx        context.Context
-	hub        *hub.Hub
-	mu         sync.Mutex
-	closed     bool
-	bg         sync.WaitGroup
-	sessions   map[string]*live.Session
-	sockets    map[*ws.Conn]bool
-	cacheMu    sync.RWMutex
-	cache      cacheData
-	refresh    sync.Mutex
-	homeMu     sync.Mutex
-	homeFlight chan struct{}
-	homeLast   time.Time
-	topMu      sync.Mutex
-	topFlights map[string]*topCall
-	instanceID string
+	cfg          Config
+	listener     net.Listener
+	lanListeners []net.Listener
+	http         *http.Server
+	cancel       context.CancelFunc
+	ctx          context.Context
+	hub          *hub.Hub
+	mu           sync.Mutex
+	closed       bool
+	bg           sync.WaitGroup
+	sessions     map[string]*live.Session
+	sockets      map[*ws.Conn]bool
+	cacheMu      sync.RWMutex
+	cache        cacheData
+	refresh      sync.Mutex
+	homeMu       sync.Mutex
+	homeFlight   chan struct{}
+	homeLast     time.Time
+	topMu        sync.Mutex
+	topFlights   map[string]*topCall
+	instanceID   string
 }
 
 func Start(cfg Config) (*Server, error) {
 	if cfg.Addr == "" {
-		cfg.Addr = "0.0.0.0:8765"
+		cfg.Addr = ":8765"
 	}
 	host, port, err := net.SplitHostPort(cfg.Addr)
 	if err != nil {
 		return nil, err
 	}
-	if cfg.LocalhostOnly {
-		host = "127.0.0.1"
-	}
+	ip := net.ParseIP(host)
+	wildcard := host == "" || (ip != nil && ip.IsUnspecified())
+	ipv6Wildcard := wildcard && ip != nil && ip.To4() == nil
 	network := "tcp"
-	if host == "" || host == "0.0.0.0" {
-		network = "tcp4"
-	} else if host == "::" {
-		network = "tcp6"
+	if wildcard {
+		if ipv6Wildcard {
+			host, network = "::1", "tcp6"
+		} else {
+			host, network = "127.0.0.1", "tcp4"
+		}
+	} else if cfg.LocalhostOnly {
+		if host == "localhost" {
+			host, network = "127.0.0.1", "tcp4"
+		} else if ip == nil || !ip.IsLoopback() {
+			return nil, errors.New("localhost-only requires a loopback address")
+		}
 	}
-	wildcard := host == "" || (net.ParseIP(host) != nil && net.ParseIP(host).IsUnspecified())
 	var identity [16]byte
 	if _, err := rand.Read(identity[:]); err != nil {
 		return nil, err
 	}
-	listener, err := net.Listen(network, net.JoinHostPort(host, port))
-	if errors.Is(err, syscall.EADDRINUSE) {
-		listener, err = net.Listen(network, net.JoinHostPort(host, "0"))
+	listener, err := listenExclusive(network, net.JoinHostPort(host, port))
+	if isAddressInUse(err) && port != "0" {
+		listener, err = listenExclusive(network, net.JoinHostPort(host, "0"))
 	}
 	if err != nil {
 		return nil, err
@@ -113,6 +120,29 @@ func Start(cfg Config) (*Server, error) {
 		listener.Close()
 		return nil, err
 	}
+	if wildcard && !cfg.LocalhostOnly && !ipv6Wildcard {
+		addresses, err := candidateLANAddresses()
+		if err != nil {
+			cancel()
+			_ = listener.Close()
+			return nil, err
+		}
+		for _, address := range addresses {
+			ln, err := listenExclusive("tcp4", net.JoinHostPort(address, portString(s.Port())))
+			if err != nil {
+				if isPermissionError(err) {
+					for _, opened := range s.lanListeners {
+						_ = opened.Close()
+					}
+					cancel()
+					_ = listener.Close()
+					return nil, err
+				}
+				continue
+			}
+			s.lanListeners = append(s.lanListeners, ln)
+		}
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/local/status", s.status)
 	mux.HandleFunc("/api/home", s.home)
@@ -128,34 +158,18 @@ func Start(cfg Config) (*Server, error) {
 		}
 		mux.ServeHTTP(w, r)
 	})
-	serve := func() {
-		server := &http.Server{Handler: handler}
-		ln := s.listener
-		s.http = server
-		go func() { _ = server.Serve(ln) }()
+	s.http = &http.Server{Handler: handler}
+	for _, ln := range append([]net.Listener{s.listener}, s.lanListeners...) {
+		go func(ln net.Listener) { _ = s.http.Serve(ln) }(ln)
 	}
-	serve()
 	if wildcard {
 		if err := s.verifyInstance(); err != nil {
-			closeCtx, stop := context.WithTimeout(context.Background(), 2*time.Second)
-			closeErr := s.http.Shutdown(closeCtx)
-			stop()
-			if closeErr != nil {
-				cancel()
-				return nil, closeErr
+			for _, ln := range append([]net.Listener{s.listener}, s.lanListeners...) {
+				_ = ln.Close()
 			}
-			listener, err = net.Listen(network, net.JoinHostPort(host, "0"))
-			if err != nil {
-				cancel()
-				return nil, err
-			}
-			s.listener = listener
-			serve()
-			if err := s.verifyInstance(); err != nil {
-				_ = s.http.Close()
-				cancel()
-				return nil, err
-			}
+			_ = s.http.Close()
+			cancel()
+			return nil, err
 		}
 	}
 	ready.Store(true)
@@ -205,6 +219,9 @@ func (s *Server) Close(ctx context.Context) error {
 	}
 	s.mu.Unlock()
 	err := s.http.Shutdown(ctx)
+	for _, ln := range append([]net.Listener{s.listener}, s.lanListeners...) {
+		_ = ln.Close()
+	}
 	for _, code := range s.hub.Codes() {
 		s.retireRoom(code)
 	}
