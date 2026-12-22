@@ -10,7 +10,7 @@
     "targets": "all",
     "externalBin": ["binaries/locald"],
     "macOS": {
-      "minimumSystemVersion": "10.15",
+      "minimumSystemVersion": "12.0",
       "hardenedRuntime": true,
       "entitlements": null
     },

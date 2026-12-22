@@ -42,6 +42,13 @@ class PolicyTests(unittest.TestCase):
         for required in ("universal-apple-darwin", "aarch64-apple-darwin", "x86_64-apple-darwin",
                          "rustup target add", "lipo -create", "cargo tauri build --target"):
             self.assertIn(required, workflow)
+        verify = workflow.split("  verify:\n", 1)[1].split("  desktop-release:\n", 1)[0]
+        desktop = workflow.split("  desktop-release:\n", 1)[1].split("  apple-store-release:\n", 1)[0]
+        self.assertIn("go-version: '1.26'", verify)
+        self.assertIn("go-version: '1.26'", desktop)
+        self.assertIn("check-developer-id.sh desktop/binaries/locald-universal-apple-darwin", desktop)
+        self.assertIn('check-developer-id.sh "${apps[0]}"', desktop)
+        self.assertIn('check-developer-id.sh "${apps[0]}/Contents/MacOS/locald"', desktop)
 
     def test_apple_release_workflow_includes_required_build_and_signing_steps(self):
         workflow = Path(__file__).with_name("workflows").joinpath("release.yml").read_text()
@@ -57,7 +64,7 @@ class PolicyTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         config = json.loads((root / "desktop/tauri.conf.json").read_text())
         macos = config["bundle"]["macOS"]
-        self.assertEqual(macos["minimumSystemVersion"], "10.15")
+        self.assertEqual(macos["minimumSystemVersion"], "12.0")
         self.assertIs(macos["hardenedRuntime"], True)
         self.assertIsNone(macos["entitlements"])
         workflow = (root / ".github/workflows/release.yml").read_text()
@@ -88,6 +95,43 @@ class PolicyTests(unittest.TestCase):
                                 capture_output=True, text=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Tag releases require macOS Developer ID signing & notarization", result.stderr)
+        result = subprocess.run(["bash", str(check), "store"],
+                                env=clean | {"GITHUB_REF": "refs/tags/v1.0.0"},
+                                capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Tag releases require Apple Store signing", result.stderr)
+
+    def test_developer_id_verification_rejects_wrong_authority_or_team(self):
+        tools = self.root / "tools"
+        tools.mkdir()
+        fake = tools / "codesign"
+        fake.write_text('''#!/bin/bash
+if [ "$1" != "-dvv" ]; then exit 2; fi
+printf '%s\\n' "$DETAILS" >&2
+exit "${CODESIGN_EXIT:-0}"
+''')
+        fake.chmod(0o755)
+        script = Path(__file__).with_name("check-developer-id.sh")
+        good = "Authority=Developer ID Application: Paulo Laureano (6VSGV745RU)\nTeamIdentifier=6VSGV745RU"
+        cases = ((good, 0, True),
+                 ("Authority=Developer ID Application: Paulo Laureano\nTeamIdentifier=OTHER", 0, False),
+                 ("Authority=Developer ID Application: Paulo Laureano\nTeamIdentifier=6VSGV745RU-extra", 0, False),
+                 ("Authority=Apple Distribution: Paulo Laureano\nTeamIdentifier=6VSGV745RU", 0, False),
+                 ("Signature=adhoc\nTeamIdentifier=6VSGV745RU", 0, False),
+                 (good, 1, False))
+        for details, exit_code, allowed in cases:
+            with self.subTest(details=details, exit_code=exit_code):
+                env = os.environ | {"PATH": str(tools) + os.pathsep + os.environ["PATH"],
+                                    "DETAILS": details, "CODESIGN_EXIT": str(exit_code)}
+                result = subprocess.run(["bash", str(script), "synthetic"], env=env,
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode == 0, allowed, result.stderr)
+
+    def test_shell_scripts_are_scanned_for_markers(self):
+        path = self.root / ".github" / "script.sh"
+        path.parent.mkdir(parents=True)
+        path.write_text(MARKER)
+        self.check(False)
 
     def test_apple_sources_are_scanned_for_markers(self):
         for name in ("mobile/applebind/bind.go", "mobile/apple/App/App.swift",
@@ -114,7 +158,7 @@ class PolicyTests(unittest.TestCase):
         source = Path(__file__).parent
         scripts = self.root / ".github"
         scripts.mkdir()
-        for name in ("package-macos-direct.sh", "check-notary-result.py"):
+        for name in ("package-macos-direct.sh", "check-notary-result.py", "check-developer-id.sh"):
             shutil.copy(source / name, scripts / name)
         (self.root / "desktop").mkdir()
         tools = self.root / "tools"
@@ -122,6 +166,13 @@ class PolicyTests(unittest.TestCase):
         stub = tools / "stub"
         stub.write_text('''#!/bin/bash
 printf '%s\\n' "$(basename "$0") $*" >> "$CALL_LOG"
+if [ "$(basename "$0")" = codesign ] && [ "$1" = -dvv ]; then
+  if [ "$2" = "${BAD_SIGNATURE_PATH:-}" ]; then
+    printf 'Authority=Developer ID Application: Paulo Laureano\\nTeamIdentifier=OTHER\\n' >&2
+  else
+    printf 'Authority=Developer ID Application: Paulo Laureano (6VSGV745RU)\\nTeamIdentifier=6VSGV745RU\\n' >&2
+  fi
+fi
 if [ "$(basename "$0")" = cargo ] && [ "$2" = build ]; then
   mkdir -p target/universal-apple-darwin/release/bundle/{macos/Test.app,dmg}
   touch target/universal-apple-darwin/release/bundle/dmg/Test.dmg
@@ -150,6 +201,15 @@ fi
         self.assertIn("notarytool submit", calls)
         self.assertIn("--keychain-profile synthetic-profile", calls)
         self.assertIn("stapler staple", calls)
+        self.assertIn("codesign -dvv desktop/binaries/locald-universal-apple-darwin", calls)
+        self.assertIn("codesign -dvv target/universal-apple-darwin/release/bundle/macos/Test.app", calls)
+        self.assertIn("codesign -dvv target/universal-apple-darwin/release/bundle/macos/Test.app/Contents/MacOS/locald", calls)
+        (self.root / "calls").unlink()
+        bad_app = "target/universal-apple-darwin/release/bundle/macos/Test.app"
+        result = subprocess.run(["bash", str(script)], env=env | {"BAD_SIGNATURE_PATH": bad_app},
+                                capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("notarytool submit", (self.root / "calls").read_text())
         (self.root / "calls").unlink()
         result = subprocess.run(["bash", str(script)], env=env | {"NOTARY_STATUS": "Invalid"},
                                 capture_output=True, text=True)
