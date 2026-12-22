@@ -46,65 +46,69 @@ final class WebViewRequestTracker {
         let httpMethod: String?
     }
 
-    struct Pending {
-        let url: URL
-        let httpMethod: String?
-        let mayBeRedirect: Bool
-        var ambiguous: Bool
-    }
-
     private struct Tracked {
         let navigation: AnyObject
         let request: Request
     }
 
-    private var pendingRequests: [Pending] = []
-    var pending: Pending? { pendingRequests.first }
+    private(set) var latestAllowedRequest: Request?
     private var requests: [ObjectIdentifier: Tracked] = [:]
+    private var latestStarted: ObjectIdentifier?
 
-    func prepare(url: URL, httpMethod: String?, mayBeRedirect: Bool) {
-        let ambiguous = !pendingRequests.isEmpty
-        if ambiguous {
-            for index in pendingRequests.indices {
-                pendingRequests[index].ambiguous = true
-            }
-        }
-        pendingRequests.append(Pending(url: url, httpMethod: httpMethod,
-                                       mayBeRedirect: mayBeRedirect, ambiguous: ambiguous))
+    func prepare(url: URL, httpMethod: String?, navigationID: UInt64) {
+        latestAllowedRequest = Request(id: navigationID, url: url, httpMethod: httpMethod)
     }
 
-    func started(_ navigation: AnyObject, navigationID: UInt64) {
-        guard let pending else { return }
-        let request = Request(id: navigationID, url: pending.url,
-                              httpMethod: pending.ambiguous ? "UNKNOWN" : pending.httpMethod)
+    @discardableResult
+    func started(_ navigation: AnyObject, actualURL: URL?, activeNavigationID: UInt64) -> Request? {
+        guard let request = latestAllowedRequest, let actualURL,
+              request.id == activeNavigationID, request.url == actualURL else { return nil }
         requests[ObjectIdentifier(navigation)] = Tracked(navigation: navigation, request: request)
-        pendingRequests.removeFirst()
+        latestStarted = ObjectIdentifier(navigation)
+        latestAllowedRequest = nil
+        return request
     }
 
     func startedUnknown(_ navigation: AnyObject, navigationID: UInt64, url: URL) {
         let request = Request(id: navigationID, url: url, httpMethod: "UNKNOWN")
         requests[ObjectIdentifier(navigation)] = Tracked(navigation: navigation, request: request)
+        latestStarted = ObjectIdentifier(navigation)
     }
 
-    func redirected(_ navigation: AnyObject, activeNavigationID: UInt64) {
+    @discardableResult
+    func redirected(_ navigation: AnyObject, actualURL: URL?, activeNavigationID: UInt64) -> Request? {
         let key = ObjectIdentifier(navigation)
-        guard let pending, pending.mayBeRedirect,
-              requests[key]?.request.id == activeNavigationID else { return }
-        let request = Request(id: activeNavigationID, url: pending.url, httpMethod: "UNKNOWN")
+        guard key == latestStarted, let allowed = latestAllowedRequest, let actualURL,
+              allowed.id == activeNavigationID, allowed.url == actualURL else { return nil }
+        let request = Request(id: activeNavigationID, url: actualURL, httpMethod: "UNKNOWN")
         requests[key] = Tracked(navigation: navigation, request: request)
-        pendingRequests.removeFirst()
+        latestAllowedRequest = nil
+        return request
     }
 
     func request(for navigation: AnyObject) -> Request? {
         requests[ObjectIdentifier(navigation)]?.request
     }
 
+    func method(for navigation: AnyObject, actualURL: URL?) -> String {
+        guard let actualURL, let request = request(for: navigation), request.url == actualURL,
+              let method = request.httpMethod else { return "UNKNOWN" }
+        return method
+    }
+
     func remove(_ navigation: AnyObject) {
-        requests.removeValue(forKey: ObjectIdentifier(navigation))
+        let key = ObjectIdentifier(navigation)
+        requests.removeValue(forKey: key)
+        if latestStarted == key { latestStarted = nil }
+    }
+
+    func discardPending() {
+        latestAllowedRequest = nil
     }
 
     func clear() {
-        pendingRequests.removeAll()
+        latestAllowedRequest = nil
+        latestStarted = nil
         requests.removeAll()
     }
 }
@@ -117,8 +121,6 @@ public final class WebViewNavigationState: ObservableObject {
     public private(set) var failedOnlineURL: URL?
     public private(set) var activeNavigationID: UInt64 = 0
     private var failedHTTPMethod: String?
-    private var pendingURL: URL?
-
     public init() {}
 
     public var onlineRetryURL: URL? {
@@ -126,27 +128,35 @@ public final class WebViewNavigationState: ObservableObject {
     }
 
     @discardableResult
-    public func beginNavigation(to url: URL, localPort: Int) -> UInt64 {
+    public func beginPendingNavigation() -> UInt64 {
         activeNavigationID += 1
-        pendingURL = url
         failedOnlineURL = nil
         failedHTTPMethod = nil
-        isViewingOnline = AppleUrlRouter.isViewingOnline(url: url, localPort: localPort)
         onlineLoadFailed = false
         return activeNavigationID
     }
 
+    public func activatePendingNavigation(to url: URL?, localPort: Int, navigationID: UInt64) {
+        guard navigationID == activeNavigationID else { return }
+        isViewingOnline = AppleUrlRouter.isViewingOnline(url: url, localPort: localPort)
+        onlineLoadFailed = false
+    }
+
+    @discardableResult
+    public func beginNavigation(to url: URL, localPort: Int) -> UInt64 {
+        let id = beginPendingNavigation()
+        activatePendingNavigation(to: url, localPort: localPort, navigationID: id)
+        return id
+    }
+
     public func commitNavigation(to url: URL?, localPort: Int, navigationID: UInt64) {
         guard navigationID == activeNavigationID else { return }
-        pendingURL = url
         isViewingOnline = AppleUrlRouter.isViewingOnline(url: url, localPort: localPort)
         onlineLoadFailed = false
     }
 
     public func navigationFailed(url: URL?, httpMethod: String?, navigationID: UInt64, cancelled: Bool) {
-        guard navigationID == activeNavigationID, !cancelled, let url, AppleUrlRouter.isOnlineURL(url),
-              pendingURL.map(AppleUrlRouter.isOnlineURL) == true else { return }
-        pendingURL = url
+        guard navigationID == activeNavigationID, !cancelled, let url, AppleUrlRouter.isOnlineURL(url) else { return }
         failedOnlineURL = url
         failedHTTPMethod = httpMethod
         isViewingOnline = true
@@ -155,7 +165,6 @@ public final class WebViewNavigationState: ObservableObject {
 
     public func requestBackToLocal() {
         activeNavigationID += 1
-        pendingURL = nil
         failedOnlineURL = nil
         failedHTTPMethod = nil
         isViewingOnline = false

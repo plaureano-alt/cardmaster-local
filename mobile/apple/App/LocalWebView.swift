@@ -144,24 +144,32 @@ struct LocalWebView: NativeWebView {
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
             guard let navigation else {
                 navState.invalidateNavigation()
+                requests.discardPending()
                 return
             }
-            if let pending = requests.pending {
-                let id = navState.beginNavigation(to: pending.url, localPort: port)
-                requests.started(navigation, navigationID: id)
+            if let pending = requests.latestAllowedRequest, pending.id != navState.activeNavigationID {
+                requests.discardPending()
+                return
+            }
+            if let request = requests.started(navigation, actualURL: webView.url,
+                                              activeNavigationID: navState.activeNavigationID) {
+                navState.activatePendingNavigation(to: webView.url, localPort: port, navigationID: request.id)
             } else if let url = webView.url {
+                requests.discardPending()
                 let id = navState.beginNavigation(to: url, localPort: port)
                 requests.startedUnknown(navigation, navigationID: id, url: url)
             } else {
+                requests.discardPending()
                 navState.invalidateNavigation()
             }
         }
 
         func webView(_ webView: WKWebView, didReceiveServerRedirectForProvisionalNavigation navigation: WKNavigation!) {
             guard let navigation else { return }
-            requests.redirected(navigation, activeNavigationID: navState.activeNavigationID)
-            guard let request = requests.request(for: navigation) else { return }
-            navState.commitNavigation(to: request.url, localPort: port, navigationID: request.id)
+            let redirected = requests.redirected(navigation, actualURL: webView.url,
+                                                  activeNavigationID: navState.activeNavigationID)
+            guard let request = redirected ?? requests.request(for: navigation) else { return }
+            navState.commitNavigation(to: webView.url, localPort: port, navigationID: request.id)
         }
 
         func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
@@ -194,9 +202,9 @@ struct LocalWebView: NativeWebView {
             let failure = error as NSError
             let url = (failure.userInfo[NSURLErrorFailingURLErrorKey] as? URL) ??
                 (failure.userInfo[NSURLErrorFailingURLStringErrorKey] as? String).flatMap(URL.init(string:)) ??
-                request.url
+                webView.url
             let cancelled = failure.domain == NSURLErrorDomain && failure.code == NSURLErrorCancelled
-            navState.navigationFailed(url: url, httpMethod: request.httpMethod,
+            navState.navigationFailed(url: url, httpMethod: requests.method(for: navigation, actualURL: url),
                                       navigationID: request.id, cancelled: cancelled)
             let shouldRetry = recovery.state.shouldRetryAfterFailure(url: url, localPort: engine.port, cancelled: cancelled)
             if recovery.state.loadFailed {
@@ -239,9 +247,9 @@ struct LocalWebView: NativeWebView {
                 webView.load(action.request)
                 decisionHandler(.cancel)
             } else {
-                if action.targetFrame?.isMainFrame == true && !isBlank {
-                    requests.prepare(url: url, httpMethod: action.request.httpMethod,
-                                     mayBeRedirect: action.navigationType == .other)
+                if action.targetFrame?.isMainFrame == true {
+                    let id = navState.beginPendingNavigation()
+                    requests.prepare(url: url, httpMethod: action.request.httpMethod, navigationID: id)
                 }
                 decisionHandler(.allow)
             }
