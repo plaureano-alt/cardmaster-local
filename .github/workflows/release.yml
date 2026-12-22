@@ -327,8 +327,8 @@ jobs:
           distribution: temurin
           java-version: '21'
       - uses: android-actions/setup-android@v3
-      - name: Install Android SDK and NDK
-        run: sdkmanager "build-tools;35.0.0" "platforms;android-36" "ndk;27.3.13750724"
+        with:
+          packages: platform-tools build-tools;35.0.0 platforms;android-36 ndk;27.3.13750724
       - name: Install mobile tools
         run: |
           go install golang.org/x/mobile/cmd/gomobile@v0.0.0-20261210021432-8278c22f72ca
