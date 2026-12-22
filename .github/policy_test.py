@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import plistlib
@@ -5,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 
@@ -60,6 +62,124 @@ class PolicyTests(unittest.TestCase):
                          "CODE_SIGNING_ALLOWED=NO", "codesign --verify --deep --strict",
                          "notarytool submit", "check-notary-result.py", "stapler staple"):
             self.assertIn(required, workflow)
+        for required in ("xcodebuild -exportArchive", "3rd Party Mac Developer Installer",
+                         "CardMasterLocal-macOS.pkg", "pkgutil --check-signature",
+                         "export-macos/*.pkg", "export-ios/*.ipa"):
+            self.assertIn(required, workflow)
+
+    def test_desktop_bundle_maps_license_files_to_flat_resource_names(self):
+        root = Path(__file__).resolve().parents[1]
+        config = json.loads((root / "desktop/tauri.conf.json").read_text())
+        self.assertEqual(config["bundle"]["resources"], {
+            "../LICENSE": "LICENSE",
+            "../client/assets/cards/ATTRIBUTION.md": "CARDS-ATTRIBUTION.md",
+        })
+
+    def test_store_export_uses_platform_profiles_and_rejects_bad_package(self):
+        workflow = Path(__file__).with_name("workflows").joinpath("release.yml").read_text()
+        step = workflow.split("      - name: Export Store packages\n", 1)[1]
+        script = textwrap.dedent(step.split("        run: |\n", 1)[1].split("      - uses:", 1)[0])
+        tools = self.root / "tools"
+        tools.mkdir()
+        xcode = tools / "xcodebuild"
+        xcode.write_text('''#!/usr/bin/env python3
+import os, pathlib, shutil, sys
+args = sys.argv[1:]
+assert args[0] == "-exportArchive"
+archive = pathlib.Path(args[args.index("-archivePath") + 1])
+options = pathlib.Path(args[args.index("-exportOptionsPlist") + 1])
+output = pathlib.Path(args[args.index("-exportPath") + 1])
+output.mkdir()
+shutil.copyfile(options, output / "used.plist")
+platform = "macOS" if "macOS" in archive.name else "iOS"
+if os.environ.get("MISSING_PACKAGE") != platform:
+    (output / ("CardMasterLocal-" + platform + (".pkg" if platform == "macOS" else ".ipa"))).touch()
+''')
+        xcode.chmod(0o755)
+        pkgutil = tools / "pkgutil"
+        pkgutil.write_text('''#!/bin/bash
+[ "$1" = --check-signature ] && [ -f "$2" ] || exit 2
+exit "${BAD_SIGNATURE:-0}"
+''')
+        pkgutil.chmod(0o755)
+        for case, overrides, succeeds in (("ok", {}, True),
+                                          ("missing", {"MISSING_PACKAGE": "macOS"}, False),
+                                          ("signature", {"BAD_SIGNATURE": "1"}, False),
+                                          ("missing-ios", {"MISSING_PACKAGE": "iOS"}, False)):
+            with self.subTest(case=case):
+                run = self.root / case
+                run.mkdir()
+                env = os.environ | {"PATH": str(tools) + os.pathsep + os.environ["PATH"],
+                                    "RUNNER_TEMP": str(run), "STORE_MACOS_UUID": "mac-profile",
+                                    "STORE_IOS_UUID": "ios-profile"} | overrides
+                result = subprocess.run(["bash", "-c", script], env=env,
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode == 0, succeeds, result.stderr)
+                if succeeds:
+                    common = {"destination": "export", "method": "app-store-connect",
+                              "signingStyle": "manual", "teamID": "6VSGV745RU",
+                              "signingCertificate": "Apple Distribution"}
+                    for platform, directory, profile in (("macOS", "export-macos", "mac-profile"),
+                                                          ("iOS", "export-ios", "ios-profile")):
+                        expected = common | {"provisioningProfiles": {
+                            "com.plaureano.cardmaster.local": profile}}
+                        if platform == "macOS":
+                            expected["installerSigningCertificate"] = "3rd Party Mac Developer Installer"
+                        with (run / directory / "used.plist").open("rb") as stream:
+                            self.assertEqual(plistlib.load(stream), expected)
+                if case == "signature":
+                    self.assertFalse((run / "export-ios").exists())
+
+    def test_collector_copies_license_documents_and_checksums(self):
+        bundle = self.root / "bundle"
+        bundle.mkdir()
+        (bundle / "sample.dmg").write_bytes(b"bundle")
+        (self.root / "LICENSE").write_bytes(b"license")
+        cards = self.root / "client/assets/cards"
+        cards.mkdir(parents=True)
+        (cards / "ATTRIBUTION.md").write_bytes(b"attribution")
+        script = Path(__file__).with_name("collect_artifacts.py")
+        result = subprocess.run([sys.executable, str(script)], cwd=self.root,
+                                env=os.environ | {"BUNDLE_ROOT": str(bundle)},
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        output = self.root / "release-artifacts"
+        expected = {"sample.dmg": b"bundle", "LICENSE": b"license",
+                    "CARDS-ATTRIBUTION.md": b"attribution"}
+        sums = (output / "SHA256SUMS.txt").read_text().splitlines()
+        self.assertEqual(len(sums), len(expected))
+        for name, data in expected.items():
+            self.assertEqual((output / name).read_bytes(), data)
+            self.assertIn(f"{hashlib.sha256(data).hexdigest()}  {name}", sums)
+
+    def test_distribution_documents_must_match_sources(self):
+        scripts = self.root / ".github"
+        scripts.mkdir()
+        check = scripts / "check-distribution-docs.sh"
+        source = Path(__file__).with_name(check.name)
+        self.assertTrue(source.is_file())
+        shutil.copy(source, check)
+        (self.root / "LICENSE").write_bytes(b"license")
+        cards = self.root / "client/assets/cards"
+        cards.mkdir(parents=True)
+        (cards / "ATTRIBUTION.md").write_bytes(b"attribution")
+        resources = self.root / "resources"
+        resources.mkdir()
+        for name in ("ATTRIBUTION.md", "CARDS-ATTRIBUTION.md"):
+            with self.subTest(name=name):
+                license_path = resources / "LICENSE"
+                attribution_path = resources / name
+                license_path.write_bytes(b"license")
+                attribution_path.write_bytes(b"attribution")
+                command = ["bash", str(check), str(resources), name]
+                self.assertEqual(subprocess.run(command, capture_output=True).returncode, 0)
+                for path in (license_path, attribution_path):
+                    path.write_bytes(b"wrong")
+                    self.assertNotEqual(subprocess.run(command, capture_output=True).returncode, 0)
+                    path.unlink()
+                    self.assertNotEqual(subprocess.run(command, capture_output=True).returncode, 0)
+                    path.write_bytes(b"license" if path == license_path else b"attribution")
+                attribution_path.unlink()
 
     def test_direct_bundle_has_hardened_runtime_and_safe_unsigned_identity(self):
         root = Path(__file__).resolve().parents[1]
@@ -76,6 +196,7 @@ class PolicyTests(unittest.TestCase):
         direct = ("APPLE_CERTIFICATE", "APPLE_CERTIFICATE_PASSWORD", "APPLE_SIGNING_IDENTITY",
                   "APPLE_API_KEY", "APPLE_API_ISSUER", "APPLE_API_KEY_P8")
         store = ("APPLE_DISTRIBUTION_CERTIFICATE", "APPLE_DISTRIBUTION_CERTIFICATE_PASSWORD",
+                 "APPLE_STORE_INSTALLER_CERTIFICATE", "APPLE_STORE_INSTALLER_CERTIFICATE_PASSWORD",
                  "APPLE_STORE_MACOS_PROFILE", "APPLE_STORE_IOS_PROFILE")
         clean = {key: value for key, value in os.environ.items() if key not in direct + store}
         for mode, names in (("direct", direct), ("store", store)):
@@ -213,6 +334,49 @@ exit "${LIPO_EXIT:-0}"
         path.parent.mkdir(parents=True)
         path.write_text(MARKER)
         self.check(False)
+
+    def test_forbidden_content_is_rejected_in_all_requested_source_types(self):
+        tokens = ("pass" + "key", "bot" + "-api", "wa" + ".me",
+                  "dupli" + "cate", ("re" + "dis").upper())
+        for suffix in (".swift", ".pbxproj", ".yml", ".sh", ".go"):
+            path = self.root / "desktop" / ("source" + suffix)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            for token in tokens:
+                with self.subTest(suffix=suffix, token=token):
+                    path.write_text(token)
+                    self.check(False)
+            path.unlink()
+
+    def test_forbidden_names_and_environment_entries_are_rejected(self):
+        for name in ("desktop/" + "pass" + "key.txt", "desktop/.env.example",
+                     "desktop/.env-cache"):
+            with self.subTest(name=name):
+                path = self.root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("ok")
+                self.check(False)
+                path.unlink()
+        for name in (".env-directory", ".env.xcframework"):
+            directory = self.root / "desktop" / name
+            directory.mkdir()
+            self.check(False)
+            directory.rmdir()
+
+    def test_linked_framework_directory_cannot_hide_source(self):
+        desktop = self.root / "desktop"
+        desktop.mkdir()
+        (desktop / "Linked.xcframework").symlink_to(self.root / "client",
+                                                   target_is_directory=True)
+        self.check(False)
+
+    def test_matching_word_boundaries_and_exact_line_exceptions(self):
+        path = self.root / "server/king/bot_astra.go"
+        path.write_text("\n" * 202 + 'return nil, 0, fmt.Errorf("dupli' + 'cate %s", c)\n')
+        self.check(True)
+        path.write_text(path.read_text().replace("%s", "%v"))
+        self.check(False)
+        path.write_text("re" + "distribution is allowed")
+        self.check(True)
 
     def test_apple_sources_are_scanned_for_markers(self):
         for name in ("mobile/applebind/bind.go", "mobile/apple/App/App.swift",

@@ -13,10 +13,12 @@ files = sorted(p for p in root.rglob("*") if p.is_file() and p.suffix.lower() in
 if not files:
     sys.exit("no desktop bundles found")
 lines = []
-for source in files:
-    target = destination / source.name
+documents = [(Path("LICENSE"), "LICENSE"),
+             (Path("client/assets/cards/ATTRIBUTION.md"), "CARDS-ATTRIBUTION.md")]
+for source, name in [(path, path.name) for path in files] + documents:
+    target = destination / name
     if target.exists():
-        sys.exit(f"ambiguous artifact name: {source.name}")
+        sys.exit(f"ambiguous artifact name: {name}")
     shutil.copy2(source, target)
     lines.append(f"{sha256(target.read_bytes()).hexdigest()}  {target.name}\n")
 (destination / "SHA256SUMS.txt").write_text("".join(lines), encoding="utf-8")

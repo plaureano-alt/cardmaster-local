@@ -127,6 +127,10 @@ jobs:
         run: |
           cargo tauri icon icons/cardmaster.svg --output icons/generated
           cargo tauri build --target "${{ matrix.triple }}" --bundles "${{ matrix.bundles }}"
+      - name: Verify direct bundle documents
+        if: runner.os == 'macOS'
+        shell: bash
+        run: bash .github/check-distribution-docs.sh "desktop/target/universal-apple-darwin/release/bundle/macos/CardMaster Local.app/Contents/Resources" CARDS-ATTRIBUTION.md
       - name: Verify, notarize and staple direct release
         if: runner.os == 'macOS' && steps.direct-signing.outputs.enabled == 'true'
         shell: bash
@@ -196,6 +200,8 @@ jobs:
           # Certificate and provisioning profiles are base64-encoded files.
           APPLE_DISTRIBUTION_CERTIFICATE: ${{ secrets.APPLE_DISTRIBUTION_CERTIFICATE }}
           APPLE_DISTRIBUTION_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_DISTRIBUTION_CERTIFICATE_PASSWORD }}
+          APPLE_STORE_INSTALLER_CERTIFICATE: ${{ secrets.APPLE_STORE_INSTALLER_CERTIFICATE }}
+          APPLE_STORE_INSTALLER_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_STORE_INSTALLER_CERTIFICATE_PASSWORD }}
           APPLE_STORE_MACOS_PROFILE: ${{ secrets.APPLE_STORE_MACOS_PROFILE }}
           APPLE_STORE_IOS_PROFILE: ${{ secrets.APPLE_STORE_IOS_PROFILE }}
         run: bash .github/apple-signing-check.sh store >> "$GITHUB_OUTPUT"
@@ -205,6 +211,8 @@ jobs:
         env:
           APPLE_DISTRIBUTION_CERTIFICATE: ${{ secrets.APPLE_DISTRIBUTION_CERTIFICATE }}
           APPLE_DISTRIBUTION_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_DISTRIBUTION_CERTIFICATE_PASSWORD }}
+          APPLE_STORE_INSTALLER_CERTIFICATE: ${{ secrets.APPLE_STORE_INSTALLER_CERTIFICATE }}
+          APPLE_STORE_INSTALLER_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_STORE_INSTALLER_CERTIFICATE_PASSWORD }}
           APPLE_STORE_MACOS_PROFILE: ${{ secrets.APPLE_STORE_MACOS_PROFILE }}
           APPLE_STORE_IOS_PROFILE: ${{ secrets.APPLE_STORE_IOS_PROFILE }}
         run: |
@@ -213,10 +221,12 @@ jobs:
           keychain="$RUNNER_TEMP/store-signing.keychain-db"
           password="$(openssl rand -hex 24)"
           printf '%s' "$APPLE_DISTRIBUTION_CERTIFICATE" | base64 -D > "$RUNNER_TEMP/store-signing.p12"
+          printf '%s' "$APPLE_STORE_INSTALLER_CERTIFICATE" | base64 -D > "$RUNNER_TEMP/store-installer.p12"
           security create-keychain -p "$password" "$keychain"
           security set-keychain-settings -lut 21600 "$keychain"
           security unlock-keychain -p "$password" "$keychain"
           security import "$RUNNER_TEMP/store-signing.p12" -k "$keychain" -P "$APPLE_DISTRIBUTION_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security import "$RUNNER_TEMP/store-installer.p12" -k "$keychain" -P "$APPLE_STORE_INSTALLER_CERTIFICATE_PASSWORD" -T /usr/bin/productbuild -T /usr/bin/productsign
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain"
           security list-keychains -d user -s "$keychain"
           profiles="$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"
@@ -236,28 +246,68 @@ jobs:
         if: steps.store-signing.outputs.enabled != 'true'
         working-directory: mobile/apple
         run: |
-          xcodebuild -project CardMasterLocal.xcodeproj -scheme CardMasterLocal-macOS -configuration Release -destination 'generic/platform=macOS' CODE_SIGNING_ALLOWED=NO build
-          xcodebuild -project CardMasterLocal.xcodeproj -scheme CardMasterLocal-iOS -configuration Release -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build
+          xcodebuild -project CardMasterLocal.xcodeproj -scheme CardMasterLocal-macOS -configuration Release -destination 'generic/platform=macOS' -derivedDataPath "$RUNNER_TEMP/unsigned-macos" CODE_SIGNING_ALLOWED=NO build
+          xcodebuild -project CardMasterLocal.xcodeproj -scheme CardMasterLocal-iOS -configuration Release -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/unsigned-ios" CODE_SIGNING_ALLOWED=NO build
+          bash ../../.github/check-distribution-docs.sh "$RUNNER_TEMP/unsigned-macos/Build/Products/Release/CardMasterLocal-macOS.app/Contents/Resources" ATTRIBUTION.md
+          bash ../../.github/check-distribution-docs.sh "$RUNNER_TEMP/unsigned-ios/Build/Products/Release-iphoneos/CardMasterLocal-iOS.app" ATTRIBUTION.md
       - name: Archive signed Apple apps
         if: steps.store-signing.outputs.enabled == 'true'
         working-directory: mobile/apple
         run: |
           xcodebuild -project CardMasterLocal.xcodeproj -scheme CardMasterLocal-macOS -configuration Release -destination 'generic/platform=macOS' -archivePath "$RUNNER_TEMP/CardMasterLocal-macOS.xcarchive" CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY='Apple Distribution' DEVELOPMENT_TEAM=6VSGV745RU PROVISIONING_PROFILE_SPECIFIER="$STORE_MACOS_UUID" archive
           xcodebuild -project CardMasterLocal.xcodeproj -scheme CardMasterLocal-iOS -configuration Release -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/CardMasterLocal-iOS.xcarchive" CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY='Apple Distribution' DEVELOPMENT_TEAM=6VSGV745RU PROVISIONING_PROFILE_SPECIFIER="$STORE_IOS_UUID" archive
+          bash ../../.github/check-distribution-docs.sh "$RUNNER_TEMP/CardMasterLocal-macOS.xcarchive/Products/Applications/CardMasterLocal-macOS.app/Contents/Resources" ATTRIBUTION.md
+          bash ../../.github/check-distribution-docs.sh "$RUNNER_TEMP/CardMasterLocal-iOS.xcarchive/Products/Applications/CardMasterLocal-iOS.app" ATTRIBUTION.md
           ditto -c -k --sequesterRsrc --keepParent "$RUNNER_TEMP/CardMasterLocal-macOS.xcarchive" "$RUNNER_TEMP/CardMasterLocal-macOS.zip"
           ditto -c -k --sequesterRsrc --keepParent "$RUNNER_TEMP/CardMasterLocal-iOS.xcarchive" "$RUNNER_TEMP/CardMasterLocal-iOS.zip"
+      - name: Export Store packages
+        if: steps.store-signing.outputs.enabled == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          for platform in macOS iOS; do
+            if [ "$platform" = macOS ]; then uuid="$STORE_MACOS_UUID"; else uuid="$STORE_IOS_UUID"; fi
+            /usr/bin/python3 - "$platform" "$uuid" "$RUNNER_TEMP/ExportOptions-$platform.plist" <<'PY'
+          import plistlib
+          import sys
+          platform, uuid, output = sys.argv[1:]
+          options = {
+              "destination": "export",
+              "method": "app-store-connect",
+              "signingStyle": "manual",
+              "teamID": "6VSGV745RU",
+              "signingCertificate": "Apple Distribution",
+              "provisioningProfiles": {"com.plaureano.cardmaster.local": uuid},
+          }
+          if platform == "macOS":
+              options["installerSigningCertificate"] = "3rd Party Mac Developer Installer"
+          with open(output, "wb") as stream:
+              plistlib.dump(options, stream)
+          PY
+          done
+          xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/CardMasterLocal-macOS.xcarchive" -exportOptionsPlist "$RUNNER_TEMP/ExportOptions-macOS.plist" -exportPath "$RUNNER_TEMP/export-macos"
+          test -f "$RUNNER_TEMP/export-macos/CardMasterLocal-macOS.pkg"
+          pkgutil --check-signature "$RUNNER_TEMP/export-macos/CardMasterLocal-macOS.pkg"
+          xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/CardMasterLocal-iOS.xcarchive" -exportOptionsPlist "$RUNNER_TEMP/ExportOptions-iOS.plist" -exportPath "$RUNNER_TEMP/export-ios"
+          shopt -s nullglob
+          ipas=("$RUNNER_TEMP"/export-ios/*.ipa)
+          [ "${#ipas[@]}" -eq 1 ]
       - uses: actions/upload-artifact@v4
         if: steps.store-signing.outputs.enabled == 'true'
         with:
           name: cardmaster-local-apple-archives
-          path: ${{ runner.temp }}/CardMasterLocal-*.zip
+          path: |
+            ${{ runner.temp }}/CardMasterLocal-*.zip
+            ${{ runner.temp }}/export-macos/*.pkg
+            ${{ runner.temp }}/export-ios/*.ipa
           if-no-files-found: error
       - name: Remove Store signing materials
         if: always()
         shell: bash
         run: |
           security delete-keychain "$RUNNER_TEMP/store-signing.keychain-db" || true
-          rm -f "$RUNNER_TEMP/store-signing.p12" "$RUNNER_TEMP/store-MACOS.provisionprofile" "$RUNNER_TEMP/store-IOS.mobileprovision" "$RUNNER_TEMP"/store-{MACOS,IOS}.plist
+          rm -f "$RUNNER_TEMP/store-signing.p12" "$RUNNER_TEMP/store-installer.p12" "$RUNNER_TEMP/store-MACOS.provisionprofile" "$RUNNER_TEMP/store-IOS.mobileprovision" "$RUNNER_TEMP"/store-{MACOS,IOS}.plist "$RUNNER_TEMP"/ExportOptions-*.plist
           profiles="$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"
           if [ -n "${STORE_MACOS_UUID:-}" ]; then rm -f "$profiles/$STORE_MACOS_UUID.provisionprofile"; fi
           if [ -n "${STORE_IOS_UUID:-}" ]; then rm -f "$profiles/$STORE_IOS_UUID.mobileprovision"; fi

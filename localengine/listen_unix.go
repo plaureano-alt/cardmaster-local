@@ -17,8 +17,9 @@ func isPermissionError(err error) bool { return errors.Is(err, os.ErrPermission)
 func isAddressInUse(err error) bool { return errors.Is(err, syscall.EADDRINUSE) }
 
 func listenExclusive(network, address string) (net.Listener, error) {
-	// This preflight detects existing listeners, but cannot make the
-	// check and bind atomic against unrelated processes.
+	// The pre-bind probe detects pre-existing live wildcard or loopback
+	// listeners. SO_REUSEADDR=1 permits TIME_WAIT reuse, but does not
+	// atomically prevent a later unrelated external wildcard bind on Darwin.
 	host, port, err := net.SplitHostPort(address)
 	if err != nil {
 		return nil, err
