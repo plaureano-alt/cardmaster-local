@@ -38,6 +38,7 @@ final class AppleEngineService: ObservableObject {
     @Published private(set) var busy = false
     @Published private(set) var startFailed = false
     @Published private(set) var failureDetail: String?
+    @Published private(set) var canRevertFailedModeSwitch = false
     @Published var confirmRestart = false
     @Published var errorMessage: String?
     private let queue = DispatchQueue(label: "com.plaureano.cardmaster.engine")
@@ -45,6 +46,7 @@ final class AppleEngineService: ObservableObject {
     private let lifecycle: AppleEngineLifecycle
     private let defaults: UserDefaults
     private var desiredMode: Bool?
+    private var previousLocalhostOnly: Bool?
     private var recoveryWaiters: [(Int?) -> Void] = []
     #if os(macOS)
     private var activity: NSObjectProtocol?
@@ -85,6 +87,8 @@ final class AppleEngineService: ObservableObject {
                     self.startFailed = false
                     self.failureDetail = nil
                     self.errorMessage = nil
+                    self.canRevertFailedModeSwitch = false
+                    self.previousLocalhostOnly = nil
                     self.keepAwake()
                     self.completeRecoveries(port: newPort)
                 }
@@ -123,12 +127,30 @@ final class AppleEngineService: ObservableObject {
         guard let mode = desiredMode, !busy else { return }
         desiredMode = nil
         confirmRestart = false
+        if canRevertFailedModeSwitch, mode == previousLocalhostOnly {
+            revertFailedModeSwitch()
+            return
+        }
+        previousLocalhostOnly = localhostOnly
+        performModeSwitch(mode, reverting: false)
+    }
+
+    func revertFailedModeSwitch() {
+        guard !busy, canRevertFailedModeSwitch, let mode = previousLocalhostOnly else { return }
+        performModeSwitch(mode, reverting: true)
+    }
+
+    private func performModeSwitch(_ mode: Bool, reverting: Bool) {
         busy = true
         // Persist the confirmed intent even if the restart fails or the app quits.
+        localhostOnly = mode
         defaults.set(mode, forKey: "localhostOnly")
+        errorMessage = nil
         queue.async {
             do {
-                let newPort = try self.lifecycle.switchMode(localhostOnly: mode)
+                let newPort = try reverting
+                    ? self.lifecycle.revertFailedModeSwitch(previousLocalhostOnly: mode)
+                    : self.lifecycle.switchMode(localhostOnly: mode)
                 let instanceID = ApplebindInstanceID()
                 DispatchQueue.main.async {
                     self.localhostOnly = mode
@@ -139,6 +161,8 @@ final class AppleEngineService: ObservableObject {
                     self.startFailed = false
                     self.failureDetail = nil
                     self.errorMessage = nil
+                    self.canRevertFailedModeSwitch = false
+                    self.previousLocalhostOnly = nil
                     self.keepAwake()
                     self.completeRecoveries(port: newPort)
                 }
@@ -150,6 +174,7 @@ final class AppleEngineService: ObservableObject {
                     self.busy = false
                     self.startFailed = port == 0
                     self.failureDetail = message
+                    self.canRevertFailedModeSwitch = true
                     self.keepAwake()
                     self.errorMessage = message
                     self.completeRecoveries(port: nil)

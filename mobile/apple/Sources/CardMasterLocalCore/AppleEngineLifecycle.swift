@@ -52,6 +52,14 @@ public final class AppleEngineLifecycle {
         return try retryPendingSwitch()
     }
 
+    public func revertFailedModeSwitch(previousLocalhostOnly: Bool) throws -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        precondition(pendingMode != nil && switchErrorMessage != nil, "No failed mode switch")
+        pendingMode = previousLocalhostOnly
+        return try retryPendingSwitch()
+    }
+
     public func resume(localhostOnly: Bool) throws -> Int {
         lock.lock()
         defer { lock.unlock() }
@@ -104,6 +112,10 @@ public struct AppleWebContentRecovery {
     }
 
     public mutating func navigationSucceeded() {
+        clearFailure()
+    }
+
+    public mutating func clearFailure() {
         retries = 0
         isPending = false
         loadFailed = false

@@ -69,11 +69,11 @@ private struct ContentView: View {
                     }
                 }
             } else if engine.startFailed {
-                RetryCard(message: engine.failureDetail ?? "Could not connect to local server") {
-                    recovery.state.manualRetry()
-                    loadFailed = false
-                    engine.resume()
-                }
+                RetryCard(
+                    message: engine.failureDetail ?? "Could not connect to local server",
+                    revert: engine.canRevertFailedModeSwitch ? { revertModeSwitch() } : nil,
+                    retry: { retryEngine() }
+                )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ProgressView("Starting CardMaster Local…")
@@ -91,21 +91,65 @@ private struct ContentView: View {
             set: { if !$0 { engine.errorMessage = nil } }
         )) {
             Button("OK") { engine.errorMessage = nil }
-            Button("Retry") { engine.errorMessage = nil; engine.resume() }
+            Button("Retry") { retryEngine() }
+            if engine.canRevertFailedModeSwitch {
+                Button("Revert") { revertModeSwitch() }
+            }
         } message: {
             Text(engine.errorMessage ?? "")
         }
+        #if os(iOS)
+        .onChange(of: engine.port) {
+            if engine.port > 0 { clearFailedRecovery() }
+        }
+        .onChange(of: engine.instanceID) {
+            if engine.port > 0 { clearFailedRecovery() }
+        }
+        #else
+        .onChange(of: engine.port) { port in
+            if port > 0 { clearFailedRecovery() }
+        }
+        .onChange(of: engine.instanceID) { _ in
+            if engine.port > 0 { clearFailedRecovery() }
+        }
+        #endif
+    }
+
+    private func clearFailedRecovery() {
+        guard recovery.state.loadFailed else { return }
+        recovery.state.clearFailure()
+        loadFailed = false
+    }
+
+    private func retryEngine() {
+        recovery.state.clearFailure()
+        loadFailed = false
+        if engine.port > 0 { retryGeneration += 1 }
+        engine.errorMessage = nil
+        engine.resume()
+    }
+
+    private func revertModeSwitch() {
+        recovery.state.clearFailure()
+        loadFailed = false
+        if engine.port > 0 { retryGeneration += 1 }
+        engine.errorMessage = nil
+        engine.revertFailedModeSwitch()
     }
 }
 
 private struct RetryCard: View {
     var message = "Could not connect to local server"
+    var revert: (() -> Void)? = nil
     let retry: () -> Void
 
     var body: some View {
         VStack(spacing: 12) {
             Text(message)
             Button("Retry", action: retry)
+            if let revert {
+                Button("Revert", action: revert)
+            }
         }
         .padding(24)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
