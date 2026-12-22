@@ -188,8 +188,10 @@ jobs:
         working-directory: mobile/applebind
         run: |
           go test -race ./...
+          go test -tags apple_urlsession -race ./...
+          (cd ../.. && go test -tags apple_urlsession ./localengine -run TestUpstream)
           mkdir -p ../apple/Frameworks
-          gomobile bind -target=ios,iossimulator,macos -iosversion=18.0 -macosversion=13.0 -o ../apple/Frameworks/Applebind.xcframework .
+          gomobile bind -target=ios,iossimulator,macos -tags apple_urlsession -iosversion=18.0 -macosversion=13.0 -o ../apple/Frameworks/Applebind.xcframework .
       - name: Test Apple package
         working-directory: mobile/apple
         run: swift test
@@ -385,3 +387,21 @@ jobs:
           name: cardmaster-local-android
           path: android-artifacts/
           if-no-files-found: error
+
+  publish-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [desktop-release, apple-store-release, android-release]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" release-artifacts/* --generate-notes --title "CardMaster Local $TAG"
