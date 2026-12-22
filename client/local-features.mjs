@@ -1,4 +1,6 @@
 // The local build has no online account, sharing, or tournament services.
+import { botDifficulties } from './room-setup.mjs';
+
 class AnonymousState {
   constructor() {
     this.account = null;
@@ -22,7 +24,21 @@ export function createFeatureBridge() {
     localOnly: true,
     accountState: new AnonymousState(),
     authClient: null,
-    botDiscovery: () => ({ start: () => {}, invite: () => {} }),
+    botDiscovery: ({ C } = {}) => ({
+      start(picker) {
+        picker.pending = false;
+        if (!C?.client?.open) {
+          picker.failed = true;
+          return;
+        }
+        picker.failed = false;
+        picker.bots = botDifficulties(picker.game).map((difficulty) => ({
+          difficulty,
+          owner: 'CardMaster',
+        }));
+      },
+      invite: () => {},
+    }),
     attachCompetitionEvents: () => {},
     competitionNotice: () => null,
     competitionOpen: () => {},

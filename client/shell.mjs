@@ -1050,7 +1050,7 @@ export function mountShell(ctx) {
       bots: [], onlineBots: [], pending: true, failed: false };
     const picker = S.botPicker;
     pickerExtension.start(picker);
-    if (!C.client.send({ t: 'req_bots', game: S.botPicker.game,
+    if (!features.localOnly && !C.client.send({ t: 'req_bots', game: S.botPicker.game,
       ...(accountState.account && accountState.anonymous ? { anonymous: true } : {}) })) {
       S.botPicker.pending = false;
       S.botPicker.failed = true;
