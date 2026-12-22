@@ -174,7 +174,7 @@ jobs:
 
   apple-store-release:
     needs: verify
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -326,6 +326,7 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
+      - uses: gradle/actions/setup-gradle@v4
       - uses: android-actions/setup-android@v3
         with:
           packages: platform-tools build-tools;35.0.0 platforms;android-36 ndk;27.3.13750724
@@ -401,6 +402,7 @@ jobs:
       - name: Assemble release assets and unified checksums
         run: |
           set -euo pipefail
+          rm -rf downloaded-artifacts/cardmaster-local-apple-archives
           mkdir -p release-assets
           find downloaded-artifacts -type f ! -name 'SHA256SUMS*' -exec cp -f {} release-assets/ \;
           (cd release-assets && sha256sum ./* > SHA256SUMS.txt)
