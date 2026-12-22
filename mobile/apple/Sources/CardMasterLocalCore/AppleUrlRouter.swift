@@ -50,6 +50,7 @@ final class WebViewRequestTracker {
         let url: URL
         let httpMethod: String?
         let mayBeRedirect: Bool
+        var ambiguous: Bool
     }
 
     private struct Tracked {
@@ -57,27 +58,41 @@ final class WebViewRequestTracker {
         let request: Request
     }
 
-    private(set) var pending: Pending?
+    private var pendingRequests: [Pending] = []
+    var pending: Pending? { pendingRequests.first }
     private var requests: [ObjectIdentifier: Tracked] = [:]
 
     func prepare(url: URL, httpMethod: String?, mayBeRedirect: Bool) {
-        pending = Pending(url: url, httpMethod: httpMethod, mayBeRedirect: mayBeRedirect)
+        let ambiguous = !pendingRequests.isEmpty
+        if ambiguous {
+            for index in pendingRequests.indices {
+                pendingRequests[index].ambiguous = true
+            }
+        }
+        pendingRequests.append(Pending(url: url, httpMethod: httpMethod,
+                                       mayBeRedirect: mayBeRedirect, ambiguous: ambiguous))
     }
 
     func started(_ navigation: AnyObject, navigationID: UInt64) {
         guard let pending else { return }
-        let request = Request(id: navigationID, url: pending.url, httpMethod: pending.httpMethod)
+        let request = Request(id: navigationID, url: pending.url,
+                              httpMethod: pending.ambiguous ? "UNKNOWN" : pending.httpMethod)
         requests[ObjectIdentifier(navigation)] = Tracked(navigation: navigation, request: request)
-        self.pending = nil
+        pendingRequests.removeFirst()
+    }
+
+    func startedUnknown(_ navigation: AnyObject, navigationID: UInt64, url: URL) {
+        let request = Request(id: navigationID, url: url, httpMethod: "UNKNOWN")
+        requests[ObjectIdentifier(navigation)] = Tracked(navigation: navigation, request: request)
     }
 
     func redirected(_ navigation: AnyObject, activeNavigationID: UInt64) {
         let key = ObjectIdentifier(navigation)
         guard let pending, pending.mayBeRedirect,
               requests[key]?.request.id == activeNavigationID else { return }
-        let request = Request(id: activeNavigationID, url: pending.url, httpMethod: pending.httpMethod)
+        let request = Request(id: activeNavigationID, url: pending.url, httpMethod: "UNKNOWN")
         requests[key] = Tracked(navigation: navigation, request: request)
-        self.pending = nil
+        pendingRequests.removeFirst()
     }
 
     func request(for navigation: AnyObject) -> Request? {
@@ -89,7 +104,7 @@ final class WebViewRequestTracker {
     }
 
     func clear() {
-        pending = nil
+        pendingRequests.removeAll()
         requests.removeAll()
     }
 }
@@ -153,5 +168,9 @@ public final class WebViewNavigationState: ObservableObject {
         activeNavigationID += 1
         onlineLoadFailed = false
         onlineRetryTrigger += 1
+    }
+
+    public func invalidateNavigation() {
+        activeNavigationID += 1
     }
 }

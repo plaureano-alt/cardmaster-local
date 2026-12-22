@@ -142,9 +142,19 @@ struct LocalWebView: NativeWebView {
         }
 
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
-            guard let navigation, let pending = requests.pending else { return }
-            let id = navState.beginNavigation(to: pending.url, localPort: port)
-            requests.started(navigation, navigationID: id)
+            guard let navigation else {
+                navState.invalidateNavigation()
+                return
+            }
+            if let pending = requests.pending {
+                let id = navState.beginNavigation(to: pending.url, localPort: port)
+                requests.started(navigation, navigationID: id)
+            } else if let url = webView.url {
+                let id = navState.beginNavigation(to: url, localPort: port)
+                requests.startedUnknown(navigation, navigationID: id, url: url)
+            } else {
+                navState.invalidateNavigation()
+            }
         }
 
         func webView(_ webView: WKWebView, didReceiveServerRedirectForProvisionalNavigation navigation: WKNavigation!) {

@@ -192,7 +192,7 @@ final class AppleUrlRouterTests: XCTestCase {
         tracker.redirected(navigation, activeNavigationID: 1)
         XCTAssertEqual(tracker.request(for: navigation)?.id, 1)
         XCTAssertEqual(tracker.request(for: navigation)?.url, redirectURL)
-        XCTAssertEqual(tracker.request(for: navigation)?.httpMethod, "GET")
+        XCTAssertEqual(tracker.request(for: navigation)?.httpMethod, "UNKNOWN")
     }
 
     func testRequestTrackerDoesNotAttachStaleRedirectToCurrentNavigation() {
@@ -212,5 +212,24 @@ final class AppleUrlRouterTests: XCTestCase {
         XCTAssertEqual(tracker.request(for: current)?.url, second)
         tracker.redirected(current, activeNavigationID: 2)
         XCTAssertEqual(tracker.request(for: current)?.url, third)
+    }
+
+    func testOverlappingPolicyActionsKeepBothNavigationsAndRetryConservatively() {
+        let tracker = WebViewRequestTracker()
+        let first = NSObject()
+        let second = NSObject()
+        let firstURL = URL(string: "https://cardmaster.plaureano.com/one")!
+        let secondURL = URL(string: "https://cardmaster.plaureano.com/two")!
+        tracker.prepare(url: firstURL, httpMethod: "POST", mayBeRedirect: false)
+        tracker.prepare(url: secondURL, httpMethod: "GET", mayBeRedirect: false)
+        tracker.started(first, navigationID: 1)
+        tracker.started(second, navigationID: 2)
+        XCTAssertEqual(tracker.request(for: first)?.id, 1)
+        XCTAssertEqual(tracker.request(for: second)?.id, 2)
+        for navigation in [first, second] {
+            guard let request = tracker.request(for: navigation) else { continue }
+            XCTAssertEqual(AppleUrlRouter.retryURL(for: request.url, httpMethod: request.httpMethod),
+                           URL(string: "https://cardmaster.plaureano.com/?client=app")!)
+        }
     }
 }
