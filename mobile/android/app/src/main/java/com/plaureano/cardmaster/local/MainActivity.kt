@@ -20,18 +20,21 @@ import android.view.View
 import android.view.WindowManager
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.Toast
+import java.io.ByteArrayInputStream
 
 class MainActivity : Activity() {
     private lateinit var webView: WebView
     private lateinit var backToLocal: Button
     private var bound = false
     private var engine: LocalEngineService.EngineBinder? = null
-    private var currentPort = 0
+    @Volatile private var currentPort = 0
+    private var clearHistoryAfterLocalLoad = false
     private val startRequestId = LocalEngineService.nextStartRequestId()
     private val activityState = ActivityEngineState(startRequestId)
     private var shownError: EngineStatus? = null
@@ -82,7 +85,7 @@ class MainActivity : Activity() {
         backToLocal = Button(this).apply {
             setText(R.string.back_to_local)
             visibility = View.GONE
-            setOnClickListener { loadLocal() }
+            setOnClickListener { returnToLocal() }
         }
         webView = WebView(this).apply {
             settings.javaScriptEnabled = true
@@ -95,11 +98,40 @@ class MainActivity : Activity() {
                 @Deprecated("Used on older Android versions")
                 override fun shouldOverrideUrlLoading(view: WebView, url: String): Boolean = route(url)
 
-                override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
+                override fun shouldInterceptRequest(
+                    view: WebView, request: WebResourceRequest
+                ): WebResourceResponse? {
+                    val url = request.url.toString()
+                    val port = currentPort
+                    if (request.isForMainFrame && !UrlRouter.isAllowedMainFrameUrl(url, port)) {
+                        if (UrlRouter.shouldOpenExternally(url, port)) {
+                            view.post { route(url) }
+                        }
+                        return WebResourceResponse(
+                            "text/plain", "utf-8", 403, "Forbidden", emptyMap(),
+                            ByteArrayInputStream(ByteArray(0))
+                        )
+                    }
+                    return null
+                }
+
+                override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
+                    if (url == null) return
+                    if (!UrlRouter.isAllowedMainFrameUrl(url, currentPort)) {
+                        view.stopLoading()
+                        returnToLocal()
+                        return
+                    }
                     updateBackToLocal(url)
                 }
 
                 override fun onPageFinished(view: WebView, url: String) {
+                    if (clearHistoryAfterLocalLoad &&
+                        url == UrlRouter.startUrl(currentPort, isTelevision()) && view.url == url
+                    ) {
+                        view.clearHistory()
+                        clearHistoryAfterLocalLoad = false
+                    }
                     updateBackToLocal(url)
                 }
 
@@ -116,7 +148,7 @@ class MainActivity : Activity() {
                             .setMessage(R.string.page_load_error)
                             .setCancelable(false)
                             .setPositiveButton(R.string.retry) { _, _ -> view.loadUrl(url) }
-                            .setNegativeButton(R.string.back_to_local) { _, _ -> loadLocal() }
+                            .setNegativeButton(R.string.back_to_local) { _, _ -> returnToLocal() }
                             .show()
                     }
                 }
@@ -168,15 +200,19 @@ class MainActivity : Activity() {
         backToLocal.visibility = if (UrlRouter.isOnlineUrl(url)) View.VISIBLE else View.GONE
     }
 
-    private fun loadLocal() {
-        if (currentPort > 0) webView.loadUrl(UrlRouter.startUrl(currentPort, isTelevision()))
+    private fun returnToLocal() {
+        if (currentPort > 0) {
+            clearHistoryAfterLocalLoad = true
+            webView.loadUrl(UrlRouter.startUrl(currentPort, isTelevision()))
+        }
     }
 
     private fun route(url: String): Boolean {
+        if (UrlRouter.isAllowedMainFrameUrl(url, currentPort)) return false
         val uri = Uri.parse(url)
         val scheme = uri.scheme?.lowercase()
         if ((scheme != "http" && scheme != "https") || uri.host == null) return true
-        if (!UrlRouter.shouldOpenExternally(url, currentPort)) return false
+        if (!UrlRouter.shouldOpenExternally(url, currentPort)) return true
         try {
             startActivity(Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE))
         } catch (_: ActivityNotFoundException) {
@@ -228,23 +264,25 @@ class MainActivity : Activity() {
 
     @Deprecated("Used for Android and TV back navigation")
     override fun onBackPressed() {
-        if (webView.canGoBack()) {
-            webView.goBack()
-        } else if (webView.url?.let(UrlRouter::isOnlineUrl) == true) {
-            loadLocal()
-        } else {
-            AlertDialog.Builder(this).setTitle(R.string.exit_title)
-                .setMessage(R.string.exit_message)
-                .setPositiveButton(R.string.stop_and_exit) { _, _ ->
-                    try {
-                        LocalEngineService.requestStop(this)
-                    } catch (_: RuntimeException) {
-                        showStopError()
+        val history = webView.copyBackForwardList()
+        val previous = history.getItemAtIndex(history.currentIndex - 1)?.url
+        when (UrlRouter.backAction(webView.url, previous, webView.canGoBack(), currentPort)) {
+            UrlRouter.BackAction.GO_BACK_WEBVIEW -> webView.goBack()
+            UrlRouter.BackAction.RETURN_TO_LOCAL_START -> returnToLocal()
+            UrlRouter.BackAction.EXIT_APP -> {
+                AlertDialog.Builder(this).setTitle(R.string.exit_title)
+                    .setMessage(R.string.exit_message)
+                    .setPositiveButton(R.string.stop_and_exit) { _, _ ->
+                        try {
+                            LocalEngineService.requestStop(this)
+                        } catch (_: RuntimeException) {
+                            showStopError()
+                        }
                     }
-                }
-                .setNeutralButton(R.string.keep_running) { _, _ -> moveTaskToBack(true) }
-                .setNegativeButton(R.string.cancel, null)
-                .show()
+                    .setNeutralButton(R.string.keep_running) { _, _ -> moveTaskToBack(true) }
+                    .setNegativeButton(R.string.cancel, null)
+                    .show()
+            }
         }
     }
 
