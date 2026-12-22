@@ -25,6 +25,31 @@ class UrlRouterTest {
         assertTrue(UrlRouter.shouldOpenExternally("http://127.0.0.1:8765@example.com/", 8765))
     }
 
+    @Test fun approvedSecureSitesStayInside() {
+        for (url in listOf(
+            "https://cardmaster.plaureano.com/?client=app",
+            "https://appleid.apple.com/sign-in",
+            "https://cardmaster.plaureano.com:443/"
+        )) {
+            assertTrue(url, UrlRouter.isOnlineUrl(url))
+            assertFalse(url, UrlRouter.shouldOpenExternally(url, 8765))
+        }
+    }
+
+    @Test fun unapprovedWebAddressesOpenOutside() {
+        for (url in listOf(
+            "http://cardmaster.plaureano.com/",
+            "https://cardmaster.plaureano.com.evil.example/",
+            "https://appleid.apple.com.evil.example/",
+            "https://cardmaster.plaureano.com:444/",
+            "https://user@cardmaster.plaureano.com/",
+            "http://user@127.0.0.1:8765/"
+        )) {
+            assertFalse(url, UrlRouter.isOnlineUrl(url))
+            assertTrue(url, UrlRouter.shouldOpenExternally(url, 8765))
+        }
+    }
+
     @Test fun nonWebAndMalformedLinksAreNotOpenedOutside() {
         assertFalse(UrlRouter.shouldOpenExternally("javascript:alert(1)", 8765))
         assertFalse(UrlRouter.shouldOpenExternally("not a URL", 8765))

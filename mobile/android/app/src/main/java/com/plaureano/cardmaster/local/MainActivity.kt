@@ -11,18 +11,24 @@ import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
+import android.view.View
 import android.view.WindowManager
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.Button
+import android.widget.LinearLayout
 import android.widget.Toast
 
 class MainActivity : Activity() {
     private lateinit var webView: WebView
+    private lateinit var backToLocal: Button
     private var bound = false
     private var engine: LocalEngineService.EngineBinder? = null
     private var currentPort = 0
@@ -73,6 +79,11 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        backToLocal = Button(this).apply {
+            setText(R.string.back_to_local)
+            visibility = View.GONE
+            setOnClickListener { loadLocal() }
+        }
         webView = WebView(this).apply {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
@@ -83,11 +94,45 @@ class MainActivity : Activity() {
 
                 @Deprecated("Used on older Android versions")
                 override fun shouldOverrideUrlLoading(view: WebView, url: String): Boolean = route(url)
+
+                override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
+                    updateBackToLocal(url)
+                }
+
+                override fun onPageFinished(view: WebView, url: String) {
+                    updateBackToLocal(url)
+                }
+
+                override fun doUpdateVisitedHistory(view: WebView, url: String, isReload: Boolean) {
+                    updateBackToLocal(url)
+                }
+
+                override fun onReceivedError(
+                    view: WebView, request: WebResourceRequest, error: WebResourceError
+                ) {
+                    val url = request.url.toString()
+                    if (request.isForMainFrame && UrlRouter.isOnlineUrl(url) && !isFinishing && !isDestroyed) {
+                        AlertDialog.Builder(this@MainActivity)
+                            .setMessage(R.string.page_load_error)
+                            .setCancelable(false)
+                            .setPositiveButton(R.string.retry) { _, _ -> view.loadUrl(url) }
+                            .setNegativeButton(R.string.back_to_local) { _, _ -> loadLocal() }
+                            .show()
+                    }
+                }
             }
             isFocusable = true
             isFocusableInTouchMode = true
         }
-        setContentView(webView)
+        setContentView(LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(backToLocal, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ))
+            addView(webView, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+            ))
+        })
         webView.requestFocus()
         startAndBind(startRequestId)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -117,6 +162,14 @@ class MainActivity : Activity() {
         val uiMode = getSystemService(UiModeManager::class.java)
         return uiMode.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION ||
             packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
+    }
+
+    private fun updateBackToLocal(url: String) {
+        backToLocal.visibility = if (UrlRouter.isOnlineUrl(url)) View.VISIBLE else View.GONE
+    }
+
+    private fun loadLocal() {
+        if (currentPort > 0) webView.loadUrl(UrlRouter.startUrl(currentPort, isTelevision()))
     }
 
     private fun route(url: String): Boolean {
@@ -177,6 +230,8 @@ class MainActivity : Activity() {
     override fun onBackPressed() {
         if (webView.canGoBack()) {
             webView.goBack()
+        } else if (webView.url?.let(UrlRouter::isOnlineUrl) == true) {
+            loadLocal()
         } else {
             AlertDialog.Builder(this).setTitle(R.string.exit_title)
                 .setMessage(R.string.exit_message)
