@@ -3,6 +3,7 @@ package localengine
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -12,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -253,6 +255,32 @@ func TestWildcardLoopbackPortIsExclusivelyOwned(t *testing.T) {
 			if err == nil {
 				_ = other.Close()
 				t.Fatalf("another listener acquired %s", addr)
+			}
+		})
+	}
+}
+
+func TestLiveWildcardAndLoopbackListenersAreExclusive(t *testing.T) {
+	for _, tc := range []struct {
+		name, first, second string
+	}{
+		{"wildcard-then-loopback", "0.0.0.0", "127.0.0.1"},
+		{"loopback-then-wildcard", "127.0.0.1", "0.0.0.0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			first, err := net.Listen("tcp4", net.JoinHostPort(tc.first, "0"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer first.Close()
+			port := first.Addr().(*net.TCPAddr).Port
+			second, err := listenExclusive("tcp4", net.JoinHostPort(tc.second, strconv.Itoa(port)))
+			if err == nil {
+				_ = second.Close()
+				t.Fatalf("listener %s shared active %s port %d", tc.second, tc.first, port)
+			}
+			if !errors.Is(err, syscall.EADDRINUSE) {
+				t.Fatalf("second listener error = %v, want EADDRINUSE", err)
 			}
 		})
 	}

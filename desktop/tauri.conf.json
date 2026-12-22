@@ -9,6 +9,15 @@
     "active": true,
     "targets": "all",
     "externalBin": ["binaries/locald"],
+    "resources": {
+      "../LICENSE": "LICENSE",
+      "../client/assets/cards/ATTRIBUTION.md": "CARDS-ATTRIBUTION.md"
+    },
+    "macOS": {
+      "minimumSystemVersion": "12.0",
+      "hardenedRuntime": true,
+      "entitlements": null
+    },
     "icon": ["icons/generated/32x32.png", "icons/generated/128x128.png", "icons/generated/128x128@2x.png", "icons/generated/icon.icns", "icons/generated/icon.ico"]
   }
 }

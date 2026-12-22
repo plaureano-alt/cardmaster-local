@@ -1,0 +1,176 @@
+import SwiftUI
+import WebKit
+#if os(iOS)
+import UIKit
+typealias NativeWebView = UIViewRepresentable
+#else
+import AppKit
+typealias NativeWebView = NSViewRepresentable
+#endif
+
+final class WebViewRecovery: ObservableObject {
+    var state = AppleWebContentRecovery()
+}
+
+struct LocalWebView: NativeWebView {
+    let port: Int
+    let engine: AppleEngineService
+    @Binding var loadFailed: Bool
+    let retryGeneration: Int
+    let recovery: WebViewRecovery
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(port: port, engine: engine, loadFailed: $loadFailed,
+                    retryGeneration: retryGeneration, recovery: recovery)
+    }
+
+    #if os(iOS)
+    func makeUIView(context: Context) -> WKWebView { createWebView(context: context) }
+    func updateUIView(_ webView: WKWebView, context: Context) { update(webView, context: context) }
+    #else
+    func makeNSView(context: Context) -> WKWebView { createWebView(context: context) }
+    func updateNSView(_ webView: WKWebView, context: Context) { update(webView, context: context) }
+    #endif
+
+    private func createWebView(context: Context) -> WKWebView {
+        let webView = WKWebView()
+        webView.navigationDelegate = context.coordinator
+        update(webView, context: context)
+        return webView
+    }
+
+    private func update(_ webView: WKWebView, context: Context) {
+        context.coordinator.port = port
+        context.coordinator.loadFailed = $loadFailed
+        if context.coordinator.retryGeneration != retryGeneration {
+            context.coordinator.retryGeneration = retryGeneration
+            context.coordinator.manualRetry(webView)
+            return
+        }
+        guard !recovery.state.loadFailed else { return }
+        guard context.coordinator.loadedPort != port ||
+                context.coordinator.loadedInstanceID != engine.instanceID else { return }
+        context.coordinator.loadedPort = port
+        context.coordinator.loadedInstanceID = engine.instanceID
+        let url = AppleUrlRouter.startURL(port: port)
+        context.coordinator.lastLocalURL = url
+        webView.load(URLRequest(url: url))
+    }
+
+    final class Coordinator: NSObject, WKNavigationDelegate {
+        var port: Int
+        var loadedPort = 0
+        var loadedInstanceID = ""
+        var loadFailed: Binding<Bool>
+        var retryGeneration: Int
+        var lastLocalURL: URL?
+        private let recovery: WebViewRecovery
+        private var retryTask: Task<Void, Never>?
+        private let engine: AppleEngineService
+        init(port: Int, engine: AppleEngineService, loadFailed: Binding<Bool>,
+             retryGeneration: Int, recovery: WebViewRecovery) {
+            self.port = port
+            self.engine = engine
+            self.loadFailed = loadFailed
+            self.retryGeneration = retryGeneration
+            self.recovery = recovery
+        }
+
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            retryTask?.cancel()
+            guard recovery.state.shouldRetryAfterWebContentTermination() else {
+                loadFailed.wrappedValue = true
+                return
+            }
+            recover(webView)
+        }
+
+        private func recover(_ webView: WKWebView) {
+            recovery.state.request()
+            engine.ensureHealthyOrRestart { [weak self, weak webView] port in
+                guard let self, let webView, self.recovery.state.isPending else { return }
+                guard let port else {
+                    self.recovery.state.recoveryFailed()
+                    self.loadFailed.wrappedValue = true
+                    return
+                }
+                guard let url = self.recovery.state.engineReady(port: port) else { return }
+                self.port = port
+                self.loadedPort = port
+                self.loadedInstanceID = self.engine.instanceID
+                self.lastLocalURL = url
+                webView.load(URLRequest(url: url))
+            }
+        }
+
+        func manualRetry(_ webView: WKWebView) {
+            retryTask?.cancel()
+            recovery.state.manualRetry()
+            recover(webView)
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            retryTask?.cancel()
+            recovery.state.navigationSucceeded()
+            loadFailed.wrappedValue = false
+        }
+
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            retryLocalFailure(webView, error: error)
+        }
+
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            retryLocalFailure(webView, error: error)
+        }
+
+        private func retryLocalFailure(_ webView: WKWebView, error: Error) {
+            let failure = error as NSError
+            let url = (failure.userInfo[NSURLErrorFailingURLErrorKey] as? URL) ??
+                (failure.userInfo[NSURLErrorFailingURLStringErrorKey] as? String).flatMap(URL.init(string:)) ??
+                webView.url ?? lastLocalURL
+            let cancelled = failure.domain == NSURLErrorDomain && failure.code == NSURLErrorCancelled
+            let shouldRetry = recovery.state.shouldRetryAfterFailure(url: url, localPort: engine.port, cancelled: cancelled)
+            if recovery.state.loadFailed {
+                retryTask?.cancel()
+                loadFailed.wrappedValue = true
+            }
+            guard shouldRetry else { return }
+            retryTask?.cancel()
+            retryTask = Task { @MainActor [weak self, weak webView] in
+                do { try await Task.sleep(nanoseconds: 1_000_000_000) }
+                catch { return }
+                guard let self, let webView else { return }
+                self.recover(webView)
+            }
+        }
+
+        func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
+                     decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+            guard let url = action.request.url else { decisionHandler(.cancel); return }
+            if action.targetFrame?.isMainFrame == true && action.navigationType != .other {
+                retryTask?.cancel()
+                recovery.state.navigationSucceeded()
+            }
+            if AppleUrlRouter.shouldOpenExternally(url: url, localPort: port) {
+                #if os(iOS)
+                UIApplication.shared.open(url)
+                #else
+                NSWorkspace.shared.open(url)
+                #endif
+                decisionHandler(.cancel)
+                return
+            }
+            let isBlank = url.absoluteString.lowercased() == "about:blank"
+            let isLocal = url.scheme?.lowercased() == "http" && url.host == "127.0.0.1" &&
+                url.port == port && url.user == nil && url.password == nil
+            guard isBlank || isLocal else { decisionHandler(.cancel); return }
+            if isLocal { lastLocalURL = url }
+            if action.targetFrame == nil {
+                webView.load(action.request)
+                decisionHandler(.cancel)
+            } else {
+                decisionHandler(.allow)
+            }
+        }
+    }
+}

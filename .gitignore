@@ -6,3 +6,7 @@
 /mobile/android/.gradle/
 /mobile/android/**/build/
 /mobile/android/local.properties
+/mobile/apple/build/
+/mobile/apple/.build/
+/mobile/apple/DerivedData/
+*.xcframework/
