@@ -1101,13 +1101,20 @@ mod tests {
                     }
                 }
                 let body = format!(r#"{{"instance_id":"{body_id}"}}"#);
-                write!(
-                    stream,
+                let response = format!(
                     "HTTP/1.0 {code} Status\r\nContent-Length: {}\r\n\r\n{}",
                     body.len(),
                     body
-                )
-                .unwrap();
+                );
+                if let Err(err) = stream.write_all(response.as_bytes()) {
+                    assert!(
+                        matches!(
+                            err.kind(),
+                            std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                        ),
+                        "unexpected write error: {err}"
+                    );
+                }
             });
             assert_eq!(status_matches(addr, "expected"), matches);
             server.join().unwrap();
