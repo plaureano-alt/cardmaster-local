@@ -160,6 +160,35 @@ final class AppleEngineLifecycleTests: XCTestCase {
         XCTAssertTrue(recovery.shouldRetryAfterFailure(url: local, localPort: 4000, cancelled: false))
     }
 
+    func testExhaustedRetriesOfferManualRecoveryWithFreshBudget() {
+        var recovery = AppleWebContentRecovery()
+        let local = URL(string: "http://127.0.0.1:4000/")!
+        XCTAssertTrue(recovery.shouldRetryAfterFailure(url: local, localPort: 4000, cancelled: false))
+        XCTAssertTrue(recovery.shouldRetryAfterFailure(url: local, localPort: 4000, cancelled: false))
+        XCTAssertFalse(recovery.loadFailed)
+        XCTAssertFalse(recovery.shouldRetryAfterFailure(url: local, localPort: 4000, cancelled: false))
+        XCTAssertTrue(recovery.loadFailed)
+        recovery.manualRetry()
+        XCTAssertFalse(recovery.loadFailed)
+        XCTAssertTrue(recovery.isPending)
+        XCTAssertEqual(recovery.engineReady(port: 4000)?.absoluteString, "http://127.0.0.1:4000/")
+        XCTAssertTrue(recovery.shouldRetryAfterFailure(url: local, localPort: 4000, cancelled: false))
+    }
+
+    func testFailedEngineRecoveryOffersRetryAndSuccessClearsFailure() {
+        var recovery = AppleWebContentRecovery()
+        recovery.request()
+        recovery.recoveryFailed()
+        XCTAssertTrue(recovery.loadFailed)
+        XCTAssertFalse(recovery.isPending)
+        recovery.manualRetry()
+        XCTAssertFalse(recovery.loadFailed)
+        XCTAssertEqual(recovery.engineReady(port: 5000)?.absoluteString, "http://127.0.0.1:5000/")
+        recovery.recoveryFailed()
+        recovery.navigationSucceeded()
+        XCTAssertFalse(recovery.loadFailed)
+    }
+
     func testLANURLJSONRejectsMalformedAndNonStringArrays() {
         XCTAssertEqual(AppleEngineLifecycle.parseLANURLsJSON("[\"http://192.168.1.3:5000/\"]"), ["http://192.168.1.3:5000/"])
         XCTAssertEqual(AppleEngineLifecycle.parseLANURLsJSON("bad"), [])

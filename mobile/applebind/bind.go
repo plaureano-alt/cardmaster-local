@@ -16,11 +16,12 @@ import (
 )
 
 var (
-	mu         sync.Mutex
-	server     *localengine.Server
-	draining   []*localengine.Server
-	startLocal = localengine.Start
-	closeLocal = (*localengine.Server).Close
+	mu             sync.Mutex
+	server         *localengine.Server
+	draining       []*localengine.Server
+	startLocal     = localengine.Start
+	closeLocal     = (*localengine.Server).Close
+	preferredPorts = []int{8765, 8766, 8767, 8768}
 )
 
 func Start(cacheDir string, localhostOnly bool) (int, error) {
@@ -29,7 +30,12 @@ func Start(cacheDir string, localhostOnly bool) (int, error) {
 	if server != nil {
 		return 0, errors.New("server already started")
 	}
-	for _, addr := range []string{":8765", ":8766", ":8767", ":8768", ":0"} {
+	for i := 0; i <= len(preferredPorts); i++ {
+		port := 0
+		if i < len(preferredPorts) {
+			port = preferredPorts[i]
+		}
+		addr := ":" + strconv.Itoa(port)
 		s, err := startLocal(localengine.Config{
 			Addr:                addr,
 			DisablePortFallback: true,

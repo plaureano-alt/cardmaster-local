@@ -35,6 +35,8 @@ struct CardMasterLocalApp: App {
 
 private struct ContentView: View {
     @ObservedObject var engine: AppleEngineService
+    @State private var loadFailed = false
+    @State private var retryGeneration = 0
 
     var body: some View {
         VStack(spacing: 0) {
@@ -55,8 +57,20 @@ private struct ContentView: View {
             }
             #endif
             if engine.port > 0 {
-                LocalWebView(port: engine.port, engine: engine)
-                    .id(engine.instanceID)
+                ZStack {
+                    LocalWebView(port: engine.port, engine: engine, loadFailed: $loadFailed,
+                                 retryGeneration: retryGeneration)
+                        .id(engine.instanceID)
+                    if loadFailed {
+                        RetryCard {
+                            loadFailed = false
+                            retryGeneration += 1
+                        }
+                    }
+                }
+            } else if engine.startFailed {
+                RetryCard { engine.resume() }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ProgressView("Starting CardMaster Local…")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -77,5 +91,19 @@ private struct ContentView: View {
         } message: {
             Text(engine.errorMessage ?? "")
         }
+    }
+}
+
+private struct RetryCard: View {
+    let retry: () -> Void
+
+    var body: some View {
+        VStack(spacing: 12) {
+            Text("Could not connect to local server")
+            Button("Retry", action: retry)
+        }
+        .padding(24)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+        .shadow(radius: 8)
     }
 }

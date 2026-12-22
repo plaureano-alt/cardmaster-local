@@ -36,6 +36,7 @@ final class AppleEngineService: ObservableObject {
     @Published private(set) var instanceID = ""
     @Published private(set) var localhostOnly: Bool
     @Published private(set) var busy = false
+    @Published private(set) var startFailed = false
     @Published var confirmRestart = false
     @Published var errorMessage: String?
     private let queue = DispatchQueue(label: "com.plaureano.cardmaster.engine")
@@ -66,6 +67,7 @@ final class AppleEngineService: ObservableObject {
     func resume() {
         guard !busy, !confirmRestart else { return }
         busy = true
+        startFailed = false
         let mode = localhostOnly
         queue.async {
             do {
@@ -76,6 +78,7 @@ final class AppleEngineService: ObservableObject {
                     self.instanceID = instanceID
                     self.port = newPort
                     self.busy = false
+                    self.startFailed = false
                     self.keepAwake()
                     self.completeRecoveries(port: newPort)
                 }
@@ -84,8 +87,11 @@ final class AppleEngineService: ObservableObject {
                 DispatchQueue.main.async {
                     self.port = port
                     self.busy = false
+                    self.startFailed = port == 0
                     self.keepAwake()
-                    self.errorMessage = error.localizedDescription
+                    if port > 0 && self.recoveryWaiters.isEmpty {
+                        self.errorMessage = error.localizedDescription
+                    }
                     self.completeRecoveries(port: nil)
                 }
             }
@@ -119,6 +125,7 @@ final class AppleEngineService: ObservableObject {
                     self.instanceID = instanceID
                     self.port = newPort
                     self.busy = false
+                    self.startFailed = false
                     self.keepAwake()
                     self.completeRecoveries(port: newPort)
                 }
@@ -127,8 +134,11 @@ final class AppleEngineService: ObservableObject {
                 DispatchQueue.main.async {
                     self.port = port
                     self.busy = false
+                    self.startFailed = port == 0
                     self.keepAwake()
-                    self.errorMessage = error.localizedDescription
+                    if port > 0 && self.recoveryWaiters.isEmpty {
+                        self.errorMessage = error.localizedDescription
+                    }
                     self.completeRecoveries(port: nil)
                 }
             }

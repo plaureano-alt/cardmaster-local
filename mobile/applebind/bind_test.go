@@ -14,7 +14,32 @@ import (
 	"cardmaster-local/localengine"
 )
 
+func useFreePreferredPorts(t *testing.T) []int {
+	t.Helper()
+	var listeners []net.Listener
+	var ports []int
+	for i := 0; i < 4; i++ {
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		listeners = append(listeners, ln)
+		t.Cleanup(func() { _ = ln.Close() })
+		ports = append(ports, ln.Addr().(*net.TCPAddr).Port)
+	}
+	for _, ln := range listeners {
+		if err := ln.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	original := preferredPorts
+	preferredPorts = ports
+	t.Cleanup(func() { preferredPorts = original })
+	return ports
+}
+
 func TestAppleStartPortHealthStatusAndLANURLs(t *testing.T) {
+	useFreePreferredPorts(t)
 	original := startLocal
 	startLocal = func(cfg localengine.Config) (*localengine.Server, error) {
 		if cfg.LANAddresses != nil {
@@ -52,6 +77,7 @@ func TestAppleStartPortHealthStatusAndLANURLs(t *testing.T) {
 }
 
 func TestApplePreferredPortIsStableAfterRestart(t *testing.T) {
+	ports := useFreePreferredPorts(t)
 	original := startLocal
 	startLocal = func(cfg localengine.Config) (*localengine.Server, error) {
 		cfg.UpstreamOrigin = "http://127.0.0.1:1"
@@ -59,21 +85,14 @@ func TestApplePreferredPortIsStableAfterRestart(t *testing.T) {
 		return localengine.Start(cfg)
 	}
 	t.Cleanup(func() { _ = Stop(); startLocal = original })
-	probe, err := net.Listen("tcp4", "127.0.0.1:8765")
-	if err != nil {
-		t.Fatalf("cannot verify preferred port: %v", err)
-	}
-	if err := probe.Close(); err != nil {
-		t.Fatal(err)
-	}
 	cache := t.TempDir()
 	for i := 0; i < 2; i++ {
 		port, err := Start(cache, true)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if port != 8765 {
-			t.Fatalf("cycle %d: preferred port = %d, want 8765", i, port)
+		if port != ports[0] {
+			t.Fatalf("cycle %d: preferred port = %d, want %d", i, port, ports[0])
 		}
 		if err := Stop(); err != nil {
 			t.Fatal(err)
@@ -82,6 +101,7 @@ func TestApplePreferredPortIsStableAfterRestart(t *testing.T) {
 }
 
 func TestAppleFallsBackWhenPreferredPortIsOccupied(t *testing.T) {
+	ports := useFreePreferredPorts(t)
 	original := startLocal
 	startLocal = func(cfg localengine.Config) (*localengine.Server, error) {
 		cfg.UpstreamOrigin = "http://127.0.0.1:1"
@@ -89,25 +109,18 @@ func TestAppleFallsBackWhenPreferredPortIsOccupied(t *testing.T) {
 		return localengine.Start(cfg)
 	}
 	t.Cleanup(func() { _ = Stop(); startLocal = original })
-	occupied, err := net.Listen("tcp4", "127.0.0.1:8765")
+	occupied, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", ports[0]))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer occupied.Close()
-	probe, err := net.Listen("tcp4", "127.0.0.1:8766")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := probe.Close(); err != nil {
-		t.Fatal(err)
-	}
 	cache := t.TempDir()
 	for cycle := 0; cycle < 2; cycle++ {
 		port, err := Start(cache, true)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if port != 8766 || HealthStatus() != "healthy" {
+		if port != ports[1] || HealthStatus() != "healthy" {
 			t.Fatalf("cycle %d: fallback port = %d, health = %s", cycle, port, HealthStatus())
 		}
 		if err := Stop(); err != nil {
@@ -117,6 +130,7 @@ func TestAppleFallsBackWhenPreferredPortIsOccupied(t *testing.T) {
 }
 
 func TestAppleUsesEphemeralPortAfterAllPreferredPortsAreOccupied(t *testing.T) {
+	ports := useFreePreferredPorts(t)
 	original := startLocal
 	startLocal = func(cfg localengine.Config) (*localengine.Server, error) {
 		cfg.UpstreamOrigin = "http://127.0.0.1:1"
@@ -124,7 +138,7 @@ func TestAppleUsesEphemeralPortAfterAllPreferredPortsAreOccupied(t *testing.T) {
 		return localengine.Start(cfg)
 	}
 	t.Cleanup(func() { _ = Stop(); startLocal = original })
-	for port := 8765; port <= 8768; port++ {
+	for _, port := range ports {
 		occupied, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", port))
 		if err != nil {
 			t.Fatal(err)
@@ -135,12 +149,18 @@ func TestAppleUsesEphemeralPortAfterAllPreferredPortsAreOccupied(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if port <= 0 || (port >= 8765 && port <= 8768) || HealthStatus() != "healthy" {
+	if port <= 0 || HealthStatus() != "healthy" {
 		t.Fatalf("ephemeral port = %d, health = %s", port, HealthStatus())
+	}
+	for _, blocked := range ports {
+		if port == blocked {
+			t.Fatalf("ephemeral port %d was occupied", port)
+		}
 	}
 }
 
 func TestAppleDoesNotRetryUnrelatedStartFailure(t *testing.T) {
+	useFreePreferredPorts(t)
 	original := startLocal
 	failure := errors.New("synthetic start failure")
 	calls := 0
@@ -155,6 +175,7 @@ func TestAppleDoesNotRetryUnrelatedStartFailure(t *testing.T) {
 }
 
 func TestAppleBlockedSiblingAndStopRetry(t *testing.T) {
+	useFreePreferredPorts(t)
 	originalStart, originalClose := startLocal, closeLocal
 	startLocal = func(cfg localengine.Config) (*localengine.Server, error) {
 		cfg.UpstreamOrigin = "http://127.0.0.1:1"
@@ -206,6 +227,7 @@ func TestAppleBlockedSiblingAndStopRetry(t *testing.T) {
 }
 
 func TestAppleHealthStatusDistinguishesTimeoutVsDead(t *testing.T) {
+	useFreePreferredPorts(t)
 	original := startLocal
 	startLocal = func(cfg localengine.Config) (*localengine.Server, error) {
 		cfg.UpstreamOrigin = "http://127.0.0.1:1"
@@ -246,6 +268,7 @@ func TestAppleHealthStatusDistinguishesTimeoutVsDead(t *testing.T) {
 }
 
 func TestAppleHealthRejectsReplacementListener(t *testing.T) {
+	useFreePreferredPorts(t)
 	for _, tc := range []struct {
 		name, body string
 		status     int
