@@ -6,6 +6,12 @@ import java.net.URISyntaxException
 object UrlRouter {
     enum class BackAction { GO_BACK_WEBVIEW, RETURN_TO_LOCAL_START, EXIT_APP }
 
+    fun isOnlineRootUrl(url: String?): Boolean {
+        if (url == null || !isOnlineUrl(url)) return false
+        val uri = URI(url)
+        return uri.host == "cardmaster.plaureano.com" && (uri.rawPath.isNullOrEmpty() || uri.rawPath == "/")
+    }
+
     fun isAllowedMainFrameUrl(url: String, localPort: Int): Boolean {
         if (url == "about:blank" || isOnlineUrl(url)) return true
         val uri = try {
@@ -19,6 +25,10 @@ object UrlRouter {
 
     @Suppress("UNUSED_PARAMETER")
     fun backAction(currentUrl: String?, previousHistoryUrl: String?, canGoBack: Boolean, localPort: Int): BackAction {
+        if (isOnlineRootUrl(currentUrl)) return BackAction.RETURN_TO_LOCAL_START
+        if (currentUrl?.equals("about:blank", ignoreCase = true) == true) {
+            return if (canGoBack) BackAction.GO_BACK_WEBVIEW else BackAction.EXIT_APP
+        }
         val currentIsOnline = currentUrl?.let(::isOnlineUrl) == true
         val previousIsOnline = previousHistoryUrl?.let(::isOnlineUrl) == true
         return if (currentIsOnline) {

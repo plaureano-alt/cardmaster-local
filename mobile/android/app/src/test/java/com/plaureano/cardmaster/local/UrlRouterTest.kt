@@ -81,6 +81,63 @@ class UrlRouterTest {
         assertFalse(UrlRouter.isAllowedMainFrameUrl("http://127.0.0.1:0/", 0))
     }
 
+    @Test fun onlineRootRequiresExactSecureHostAndRootPath() {
+        for (url in listOf(
+            "https://cardmaster.plaureano.com",
+            "https://cardmaster.plaureano.com/?client=app",
+            "https://cardmaster.plaureano.com:443/#top"
+        )) {
+            assertTrue(url, UrlRouter.isOnlineRootUrl(url))
+        }
+        for (url in listOf(
+            null,
+            "not a URL",
+            "http://cardmaster.plaureano.com/",
+            "https://user@cardmaster.plaureano.com/",
+            "https://cardmaster.plaureano.com:444/",
+            "https://cardmaster.plaureano.com.evil.example/",
+            "https://appleid.apple.com/",
+            "https://cardmaster.plaureano.com/play"
+        )) {
+            assertFalse(url, UrlRouter.isOnlineRootUrl(url))
+        }
+    }
+
+    @Test fun backFromOnlineRootReturnsToLocalEvenWithOnlineHistory() {
+        for (url in listOf(
+            "https://cardmaster.plaureano.com",
+            "https://cardmaster.plaureano.com/",
+            "https://cardmaster.plaureano.com/?client=app",
+            "https://cardmaster.plaureano.com:443/"
+        )) {
+            for (previous in listOf(
+                "https://appleid.apple.com/sign-in",
+                "https://cardmaster.plaureano.com/play",
+                "http://127.0.0.1:8765/"
+            )) {
+                assertEquals(url, UrlRouter.BackAction.RETURN_TO_LOCAL_START,
+                    UrlRouter.backAction(url, previous, true, 8765))
+            }
+            assertEquals(UrlRouter.BackAction.RETURN_TO_LOCAL_START,
+                UrlRouter.backAction(url, null, false, 8765))
+        }
+    }
+
+    @Test fun backFromBlankUsesHistoryRegardlessOfPreviousPage() {
+        for (previous in listOf(
+            "https://appleid.apple.com/sign-in",
+            "http://127.0.0.1:8765/",
+            null
+        )) {
+            assertEquals(UrlRouter.BackAction.GO_BACK_WEBVIEW,
+                UrlRouter.backAction("about:blank", previous, true, 8765))
+            assertEquals(UrlRouter.BackAction.GO_BACK_WEBVIEW,
+                UrlRouter.backAction("ABOUT:BLANK", previous, true, 8765))
+            assertEquals(UrlRouter.BackAction.EXIT_APP,
+                UrlRouter.backAction("about:blank", previous, false, 8765))
+        }
+    }
+
     @Test fun backWithinOnlineHistoryStaysOnline() {
         val current = "https://appleid.apple.com/sign-in"
         assertEquals(UrlRouter.BackAction.GO_BACK_WEBVIEW, UrlRouter.backAction(
