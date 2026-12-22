@@ -144,7 +144,7 @@ def verify(root):
             path = base / name
             if name.lower().startswith(".env"):
                 raise ValueError(f"environment file: {path.relative_to(root)}")
-            if path.relative_to(root) not in ignored and path.is_symlink():
+            if path.relative_to(root) != Path(".git") and path.is_symlink():
                 raise ValueError(f"linked directory: {path}")
         dirs[:] = [name for name in dirs
                    if (base / name).relative_to(root) not in ignored

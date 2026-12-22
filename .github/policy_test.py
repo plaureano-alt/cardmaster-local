@@ -357,6 +357,14 @@ exit "${LIPO_EXIT:-0}"
         rogue.write_text("pass" + "key")
         self.check(False)
 
+    def test_symlinked_applebind_xcframework_is_rejected(self):
+        frameworks = self.root / "mobile/apple/Frameworks"
+        frameworks.mkdir(parents=True)
+        (frameworks / "Applebind.xcframework").symlink_to(
+            self.root / "client", target_is_directory=True
+        )
+        self.check(False)
+
     def test_forbidden_names_and_environment_entries_are_rejected(self):
         for name in ("desktop/" + "pass" + "key.txt", "desktop/.env.example",
                      "desktop/.env-cache"):
