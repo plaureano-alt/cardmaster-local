@@ -1,5 +1,6 @@
 import json
 import os
+import plistlib
 import shutil
 import subprocess
 import sys
@@ -106,11 +107,18 @@ class PolicyTests(unittest.TestCase):
         tools.mkdir()
         fake = tools / "codesign"
         fake.write_text('''#!/bin/bash
+if [ "$1" = --arch ]; then shift 2; fi
 if [ "$1" != "-dvv" ]; then exit 2; fi
 printf '%s\\n' "$DETAILS" >&2
 exit "${CODESIGN_EXIT:-0}"
 ''')
         fake.chmod(0o755)
+        lipo = tools / "lipo"
+        lipo.write_text('''#!/bin/bash
+[ "$1" = -archs ] || exit 2
+printf 'arm64 x86_64\\n'
+''')
+        lipo.chmod(0o755)
         script = Path(__file__).with_name("check-developer-id.sh")
         good = "Authority=Developer ID Application: Paulo Laureano (6VSGV745RU)\nTeamIdentifier=6VSGV745RU"
         cases = ((good, 0, True),
@@ -126,6 +134,79 @@ exit "${CODESIGN_EXIT:-0}"
                 result = subprocess.run(["bash", str(script), "synthetic"], env=env,
                                         capture_output=True, text=True)
                 self.assertEqual(result.returncode == 0, allowed, result.stderr)
+
+    def test_developer_id_verifies_all_universal_architectures_and_main_app_executable(self):
+        tools = self.root / "tools"
+        tools.mkdir()
+        codesign = tools / "codesign"
+        codesign.write_text('''#!/bin/bash
+arch=default
+if [ "$1" = --arch ]; then arch="$2"; shift 2; fi
+[ "$1" = -dvv ] || exit 2
+printf 'codesign %s %s\\n' "$arch" "$2" >> "$CALL_LOG"
+if [ "$arch" = "${FAIL_SLICE:-}" ]; then exit 1; fi
+if [ "$arch" = x86_64 ] && [ "${BAD_SLICE:-}" = team ]; then
+  printf 'Authority=Developer ID Application: Paulo\\nTeamIdentifier=OTHER\\n' >&2
+elif [ "$arch" = x86_64 ] && [ "${BAD_SLICE:-}" = authority ]; then
+  printf 'Authority=Apple Distribution: Paulo\\nTeamIdentifier=6VSGV745RU\\n' >&2
+else
+  printf 'Authority=Developer ID Application: Paulo\\nTeamIdentifier=6VSGV745RU\\n' >&2
+fi
+''')
+        lipo = tools / "lipo"
+        lipo.write_text('''#!/bin/bash
+[ "$1" = -archs ] || exit 2
+printf 'lipo %s\\n' "$2" >> "$CALL_LOG"
+printf '%s\\n' "${ARCHS-x86_64 arm64}"
+exit "${LIPO_EXIT:-0}"
+''')
+        codesign.chmod(0o755)
+        lipo.chmod(0o755)
+        script = Path(__file__).with_name("check-developer-id.sh")
+        log = self.root / "calls"
+        env = os.environ | {"PATH": str(tools) + os.pathsep + os.environ["PATH"],
+                            "CALL_LOG": str(log)}
+        binary = self.root / "locald"
+        binary.touch()
+        for fault in ("team", "authority"):
+            with self.subTest(fault=fault):
+                result = subprocess.run(["bash", str(script), str(binary)],
+                                        env=env | {"BAD_SLICE": fault},
+                                        capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("x86_64", result.stderr)
+        log.unlink()
+        result = subprocess.run(["bash", str(script), str(binary)], env=env,
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = log.read_text()
+        self.assertIn(f"codesign default {binary}", calls)
+        self.assertIn(f"codesign x86_64 {binary}", calls)
+        self.assertIn(f"codesign arm64 {binary}", calls)
+        for overrides in ({"LIPO_EXIT": "1"}, {"ARCHS": ""}, {"ARCHS": "arm64 .."},
+                          {"FAIL_SLICE": "x86_64"}):
+            with self.subTest(overrides=overrides):
+                result = subprocess.run(["bash", str(script), str(binary)], env=env | overrides,
+                                        capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertTrue(result.stderr)
+
+        app = self.root / "CardMaster Local.app"
+        macos = app / "Contents" / "MacOS"
+        macos.mkdir(parents=True)
+        (app / "Contents" / "Info.plist").write_bytes(
+            plistlib.dumps({"CFBundleExecutable": "CardMaster Local"}))
+        executable = macos / "CardMaster Local"
+        executable.touch()
+        (macos / "locald").touch()
+        log.unlink()
+        result = subprocess.run(["bash", str(script), str(app)], env=env,
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = log.read_text()
+        self.assertIn(f"lipo {executable}", calls)
+        self.assertIn(f"codesign x86_64 {app}", calls)
+        self.assertIn(f"codesign arm64 {app}", calls)
 
     def test_shell_scripts_are_scanned_for_markers(self):
         path = self.root / ".github" / "script.sh"
@@ -166,6 +247,10 @@ exit "${CODESIGN_EXIT:-0}"
         stub = tools / "stub"
         stub.write_text('''#!/bin/bash
 printf '%s\\n' "$(basename "$0") $*" >> "$CALL_LOG"
+if [ "$(basename "$0")" = lipo ] && [ "$1" = -archs ]; then
+  printf 'arm64 x86_64\\n'
+fi
+if [ "$(basename "$0")" = codesign ] && [ "$1" = --arch ]; then shift 2; fi
 if [ "$(basename "$0")" = codesign ] && [ "$1" = -dvv ]; then
   if [ "$2" = "${BAD_SIGNATURE_PATH:-}" ]; then
     printf 'Authority=Developer ID Application: Paulo Laureano\\nTeamIdentifier=OTHER\\n' >&2
@@ -174,7 +259,13 @@ if [ "$(basename "$0")" = codesign ] && [ "$1" = -dvv ]; then
   fi
 fi
 if [ "$(basename "$0")" = cargo ] && [ "$2" = build ]; then
-  mkdir -p target/universal-apple-darwin/release/bundle/{macos/Test.app,dmg}
+  mkdir -p target/universal-apple-darwin/release/bundle/{macos/Test.app/Contents/MacOS,dmg}
+  cat > target/universal-apple-darwin/release/bundle/macos/Test.app/Contents/Info.plist <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>CFBundleExecutable</key><string>CardMaster Local</string></dict></plist>
+PLIST
+  touch "target/universal-apple-darwin/release/bundle/macos/Test.app/Contents/MacOS/CardMaster Local"
   touch target/universal-apple-darwin/release/bundle/dmg/Test.dmg
 fi
 if [ "$(basename "$0")" = xcrun ] && [ "$1" = notarytool ]; then
