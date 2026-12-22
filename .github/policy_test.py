@@ -338,7 +338,7 @@ exit "${LIPO_EXIT:-0}"
     def test_forbidden_content_is_rejected_in_all_requested_source_types(self):
         tokens = ("pass" + "key", "bot" + "-api", "wa" + ".me",
                   "dupli" + "cate", ("re" + "dis").upper())
-        for suffix in (".swift", ".pbxproj", ".yml", ".sh", ".go"):
+        for suffix in (".swift", ".pbxproj", ".yml", ".sh", ".go", ".svg"):
             path = self.root / "desktop" / ("source" + suffix)
             path.parent.mkdir(parents=True, exist_ok=True)
             for token in tokens:
@@ -346,6 +346,16 @@ exit "${LIPO_EXIT:-0}"
                     path.write_text(token)
                     self.check(False)
             path.unlink()
+
+    def test_only_generated_applebind_xcframework_is_ignored(self):
+        generated = self.root / "mobile/apple/Frameworks/Applebind.xcframework/Info.plist"
+        generated.parent.mkdir(parents=True)
+        generated.write_text("pass" + "key")
+        self.check(True)
+        rogue = self.root / "desktop/Rogue.xcframework/source.swift"
+        rogue.parent.mkdir(parents=True)
+        rogue.write_text("pass" + "key")
+        self.check(False)
 
     def test_forbidden_names_and_environment_entries_are_rejected(self):
         for name in ("desktop/" + "pass" + "key.txt", "desktop/.env.example",
@@ -635,8 +645,8 @@ fi
 
     def test_apple_build_outputs_skipped_but_sibling_sources_scanned(self):
         for directory in ("mobile/apple/build", "mobile/apple/.build",
-                          "mobile/apple/DerivedData", "mobile/apple/Lib.xcframework",
-                          "desktop/Lib.xcframework"):
+                          "mobile/apple/DerivedData",
+                          "mobile/apple/Frameworks/Applebind.xcframework"):
             with self.subTest(directory=directory):
                 generated = self.root / directory / "nested" / "generated.swift"
                 generated.parent.mkdir(parents=True, exist_ok=True)

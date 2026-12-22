@@ -32,7 +32,7 @@ FORBIDDEN_TOKENS = (
     "whatsappShareHref", "wa.me",
 )
 SCAN_EXTENSIONS = frozenset({
-    ".go", ".rs", ".mjs", ".html", ".css", ".json", ".webmanifest",
+    ".go", ".rs", ".mjs", ".html", ".css", ".json", ".webmanifest", ".svg",
     ".kt", ".kts", ".xml", ".properties", ".swift", ".plist", ".entitlements",
     ".pbxproj", ".yml", ".yaml", ".sh",
 })
@@ -109,7 +109,8 @@ def verify(root):
     ignored = {Path(".git"), Path("desktop/target"), Path("desktop/binaries"),
                Path("desktop/icons/generated"), Path("desktop/gen"),
                Path("mobile/android/.gradle"), Path("mobile/apple/build"),
-               Path("mobile/apple/.build"), Path("mobile/apple/DerivedData")}
+               Path("mobile/apple/.build"), Path("mobile/apple/DerivedData"),
+               Path("mobile/apple/Frameworks/Applebind.xcframework")}
 
     def fail_walk(exc):
         raise exc
@@ -147,7 +148,6 @@ def verify(root):
                 raise ValueError(f"linked directory: {path}")
         dirs[:] = [name for name in dirs
                    if (base / name).relative_to(root) not in ignored
-                   and not name.lower().endswith(".xcframework")
                    and not (base.relative_to(root).parts[:2] == ("mobile", "android")
                              and name == "build")]
         for name in dirs:
