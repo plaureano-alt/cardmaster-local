@@ -446,7 +446,9 @@ export function mountShell(ctx) {
         `<button class="btn big${i ? ' ghost' : ''}" type="button" data-act="${action}">${esc(C.T(key))}</button>`,
       ).join('')}</nav>` + (!accountState.account ? `<div class="home-quick-play">${['sueca', 'king'].map((game) =>
         `<button class="btn big" type="button" data-act="quick-play" data-game="${game}">${esc(C.T(`home.play_${game}_now`))}</button>`,
-      ).join('')}</div>` : '') + notice());
+      ).join('')}</div>` : '')
+        + (isLocalMode() && !isTVMode() ? `<button class="btn ghost big" type="button" data-act="play-online">${esc(C.T('loc.play_online'))}</button>` : '')
+        + notice());
       const gameClips = homeData?.clippings_by_game && typeof homeData.clippings_by_game === 'object';
       const press = gameClips ? games.slice(0, 3).map((game) => {
         const items = (Array.isArray(homeData.clippings_by_game[game]) ? homeData.clippings_by_game[game] : [])
@@ -1311,6 +1313,11 @@ export function mountShell(ctx) {
     if (online.shareAction(act)) return;
     const set = (key, value) => C.settings.set(key, value);
     switch (act) {
+      case 'play-online':
+        if (isLocalMode() && !isTVMode() && S.screen === 'home') {
+          (C.navigate || ((url) => (C.win || C.doc.defaultView)?.location?.assign?.(url)))('https://cardmaster.plaureano.com/?client=app');
+        }
+        break;
       case 'retry-lan':
         if (['room', 'tv-room'].includes(S.screen) && isLocalMode() && homeStatus !== 'loading') void fetchHome();
         break;

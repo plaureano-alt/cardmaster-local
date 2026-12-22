@@ -38,11 +38,22 @@ private struct ContentView: View {
     @State private var loadFailed = false
     @State private var retryGeneration = 0
     @StateObject private var recovery = WebViewRecovery()
+    @StateObject private var navState = WebViewNavigationState()
 
     var body: some View {
         VStack(spacing: 0) {
             #if os(iOS)
             HStack {
+                if navState.isViewingOnline {
+                    Button(action: navState.requestBackToLocal) {
+                        Label("Back to Local", systemImage: "chevron.left")
+                            .font(.subheadline.weight(.semibold))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(.thinMaterial, in: Capsule())
+                    }
+                    .padding(.leading, 12)
+                }
                 Spacer()
                 Menu {
                     Toggle("Localhost-Only Mode (Disable LAN)", isOn: Binding(
@@ -60,11 +71,15 @@ private struct ContentView: View {
             if engine.port > 0 {
                 ZStack {
                     LocalWebView(port: engine.port, engine: engine, loadFailed: $loadFailed,
-                                 retryGeneration: retryGeneration, recovery: recovery)
+                                 retryGeneration: retryGeneration, recovery: recovery, navState: navState)
                     if loadFailed {
                         RetryCard {
                             loadFailed = false
                             retryGeneration += 1
+                        }
+                    } else if navState.onlineLoadFailed {
+                        RetryCard(message: "Could not connect to CardMaster Online") {
+                            navState.requestOnlineRetry()
                         }
                     }
                 }
@@ -80,6 +95,15 @@ private struct ContentView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+        #if os(macOS)
+        .toolbar {
+            ToolbarItem {
+                if navState.isViewingOnline {
+                    Button("Back to Local", action: navState.requestBackToLocal)
+                }
+            }
+        }
+        #endif
         .alert("Restart the local server?", isPresented: $engine.confirmRestart) {
             Button("Cancel", role: .cancel) { engine.cancelModeChange() }
             Button("Restart & Switch", role: .destructive) { engine.confirmModeChange() }

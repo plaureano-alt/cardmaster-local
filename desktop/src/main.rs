@@ -11,9 +11,46 @@ use std::{
     time::{Duration, Instant},
 };
 use tauri::{
-    menu::{CheckMenuItem, Menu, Submenu},
+    menu::{CheckMenuItem, Menu, MenuItem, Submenu},
     Manager, WebviewUrl, WebviewWindowBuilder,
 };
+
+fn is_allowed_app_url(url: &tauri::Url, local_port: u16) -> bool {
+    if url.as_str() == "about:blank" {
+        return true;
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    match (url.scheme(), url.host_str(), url.port_or_known_default()) {
+        ("http", Some("127.0.0.1"), Some(port)) => port == local_port,
+        ("https", Some("cardmaster.plaureano.com" | "appleid.apple.com"), Some(443)) => true,
+        _ => false,
+    }
+}
+
+fn external_browser_url(url: &tauri::Url, local_port: u16) -> Option<String> {
+    let target = url.as_str();
+    if matches!(url.scheme(), "http" | "https")
+        && !is_allowed_app_url(url, local_port)
+        && !target.bytes().any(|b| {
+            b.is_ascii_control()
+                || b.is_ascii_whitespace()
+                || matches!(b, b'"' | b'\'' | b'<' | b'>')
+        })
+    {
+        Some(target.to_string())
+    } else {
+        None
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn launch_external_browser_command(target: &str) -> Command {
+    let mut command = Command::new("rundll32");
+    command.args(["url.dll,FileProtocolHandler", target]);
+    command
+}
 
 fn read_localhost_only(path: &Path) -> io::Result<bool> {
     match std::fs::read(path) {
@@ -330,6 +367,7 @@ struct RuntimeState {
     settings: PathBuf,
     localhost_only: bool,
     addr: Option<SocketAddr>,
+    local_url: Option<String>,
     confirming: bool,
     restarting: bool,
     exiting: bool,
@@ -345,6 +383,11 @@ enum ConfirmationRequest {
 type RestartInfo = (PathBuf, PathBuf, bool, bool, Option<Sidecar>);
 
 impl RuntimeState {
+    fn set_local_url(&mut self, url: Option<String>) {
+        self.addr = url.as_deref().and_then(url_socket_addr);
+        self.local_url = url;
+    }
+
     fn request_confirmation(&mut self) -> ConfirmationRequest {
         if self.restarting || self.exiting {
             ConfirmationRequest::Busy
@@ -361,6 +404,7 @@ impl RuntimeState {
             return None;
         }
         self.restarting = true;
+        self.set_local_url(None);
         Some((
             self.path.clone(),
             self.settings.clone(),
@@ -405,7 +449,7 @@ fn begin_network_restart(app: &tauri::AppHandle, toggle: &CheckMenuItem<tauri::W
             }
             state.sidecar = child;
             state.localhost_only = mode;
-            state.addr = url.as_deref().and_then(url_socket_addr);
+            state.set_local_url(url.clone());
             state.restarting = false;
         }
         if let (Some(window), Some(url)) = (app.get_webview_window("main"), url) {
@@ -505,6 +549,7 @@ fn main() {
                 settings,
                 localhost_only,
                 addr: url_socket_addr(&url),
+                local_url: Some(url.clone()),
                 confirming: false,
                 restarting: false,
                 exiting: false,
@@ -517,7 +562,14 @@ fn main() {
                 localhost_only,
                 None::<&str>,
             )?;
-            let network = Submenu::with_items(app, "Network", true, &[&toggle])?;
+            let back_to_local = MenuItem::with_id(
+                app,
+                "back-to-local",
+                "Back to Local",
+                true,
+                Some("CmdOrCtrl+L"),
+            )?;
+            let network = Submenu::with_items(app, "Network", true, &[&toggle, &back_to_local])?;
             let menu = match app.menu() {
                 Some(menu) => menu,
                 None => Menu::default(app.handle())?,
@@ -525,6 +577,16 @@ fn main() {
             menu.append(&network)?;
             app.set_menu(menu)?;
             app.on_menu_event(move |app, event| {
+                if event.id().as_ref() == "back-to-local" {
+                    let state = app.state::<Mutex<RuntimeState>>();
+                    let url = state.lock().ok().and_then(|state| state.local_url.clone());
+                    if let (Some(window), Some(url)) = (app.get_webview_window("main"), url) {
+                        if let Ok(url) = url.parse() {
+                            let _ = window.navigate(url);
+                        }
+                    }
+                    return;
+                }
                 if event.id().as_ref() != "localhost-only" {
                     return;
                 }
@@ -583,10 +645,38 @@ fn main() {
                     }
                 });
             });
+            let navigation_app = app.handle().clone();
             WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url.parse()?))
                 .title("CardMaster Local")
                 .inner_size(1280.0, 800.0)
                 .min_inner_size(1024.0, 700.0)
+                .on_navigation(move |url| {
+                    if url.as_str() == "about:blank" {
+                        return true;
+                    }
+                    let state = navigation_app.state::<Mutex<RuntimeState>>();
+                    let port = state
+                        .lock()
+                        .ok()
+                        .and_then(|state| state.addr.map(|addr| addr.port()));
+                    let Some(port) = port else {
+                        return false;
+                    };
+                    if is_allowed_app_url(url, port) {
+                        return true;
+                    }
+                    if let Some(target) = external_browser_url(url, port) {
+                        thread::spawn(move || {
+                            #[cfg(target_os = "macos")]
+                            let _ = Command::new("open").arg(&target).status();
+                            #[cfg(target_os = "linux")]
+                            let _ = Command::new("xdg-open").arg(&target).status();
+                            #[cfg(target_os = "windows")]
+                            let _ = launch_external_browser_command(&target).status();
+                        });
+                    }
+                    false
+                })
                 .build()?;
             Ok(())
         })
@@ -618,6 +708,116 @@ mod tests {
         thread,
         time::Duration,
     };
+
+    #[test]
+    fn app_navigation_allows_only_local_and_approved_secure_sites() {
+        for (raw, expected) in [
+            ("about:blank", true),
+            ("http://127.0.0.1:8765/?join=ABCD", true),
+            ("https://cardmaster.plaureano.com/?client=app", true),
+            ("https://cardmaster.plaureano.com:443/", true),
+            ("https://appleid.apple.com/sign-in", true),
+            ("http://cardmaster.plaureano.com/", false),
+            ("https://cardmaster.plaureano.com.evil.example/", false),
+            ("https://appleid.apple.com.evil.example/", false),
+            ("https://cardmaster.plaureano.com:444/", false),
+            ("https://user@cardmaster.plaureano.com/", false),
+            ("http://user@127.0.0.1:8765/", false),
+            ("http://127.0.0.1:8766/", false),
+            ("javascript:alert(1)", false),
+        ] {
+            assert_eq!(
+                super::is_allowed_app_url(&raw.parse().unwrap(), 8765),
+                expected,
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn external_browser_receives_only_unapproved_web_urls() {
+        for (raw, expected) in [
+            (
+                "https://plaureano.com/cardmaster/en/",
+                Some("https://plaureano.com/cardmaster/en/"),
+            ),
+            (
+                "http://cardmaster.plaureano.com/",
+                Some("http://cardmaster.plaureano.com/"),
+            ),
+            (
+                "https://cardmaster.plaureano.com.evil.example/",
+                Some("https://cardmaster.plaureano.com.evil.example/"),
+            ),
+            (
+                "https://plaureano.com/search?a=1&b=2",
+                Some("https://plaureano.com/search?a=1&b=2"),
+            ),
+            ("https://plaureano.com/it's", None),
+            ("http://127.0.0.1:8765/", None),
+            ("https://cardmaster.plaureano.com/?client=app", None),
+            ("https://appleid.apple.com/auth/authorize", None),
+            ("about:blank", None),
+            ("javascript:alert(1)", None),
+        ] {
+            assert_eq!(
+                super::external_browser_url(&raw.parse().unwrap(), 8765).as_deref(),
+                expected,
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn external_browser_serialization_escapes_unsafe_input_characters() {
+        let url: tauri::Url = "https://plaureano.com/a b\"<>?a=one two\n&b=2"
+            .parse()
+            .unwrap();
+        let target = super::external_browser_url(&url, 8765).unwrap();
+        assert_eq!(
+            target,
+            "https://plaureano.com/a%20b%22%3C%3E?a=one%20two&b=2"
+        );
+        assert!(!target.bytes().any(|b| b.is_ascii_whitespace()
+            || b.is_ascii_control()
+            || matches!(b, b'"' | b'\'' | b'<' | b'>')));
+    }
+
+    #[test]
+    fn windows_external_browser_command_avoids_shell_parsing() {
+        let target = "https://plaureano.com/search?a=1&b=2|x^y%20z";
+        let command = super::launch_external_browser_command(target);
+        assert_eq!(command.get_program(), "rundll32");
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            ["url.dll,FileProtocolHandler", target]
+        );
+    }
+
+    #[test]
+    fn local_destination_tracks_restart_and_recovery() {
+        let mut state = super::RuntimeState {
+            sidecar: None,
+            path: PathBuf::from("locald"),
+            settings: PathBuf::from("settings.json"),
+            localhost_only: false,
+            addr: None,
+            local_url: None,
+            confirming: true,
+            restarting: false,
+            exiting: false,
+        };
+        state.set_local_url(Some("http://127.0.0.1:8765".into()));
+        assert_eq!(state.local_url.as_deref(), Some("http://127.0.0.1:8765"));
+        state.begin_restart().unwrap();
+        assert_eq!(state.local_url, None);
+        state.set_local_url(Some("http://127.0.0.1:9876".into()));
+        assert_eq!(state.local_url.as_deref(), Some("http://127.0.0.1:9876"));
+        assert_eq!(state.addr.unwrap().port(), 9876);
+        state.set_local_url(None);
+        assert_eq!(state.local_url, None);
+        assert_eq!(state.addr, None);
+    }
 
     #[test]
     fn active_room_status_parses_unsigned_count_or_unknown() {
@@ -691,6 +891,7 @@ mod tests {
             settings: PathBuf::from("settings.json"),
             localhost_only: false,
             addr: None,
+            local_url: None,
             confirming: false,
             restarting: false,
             exiting: false,
