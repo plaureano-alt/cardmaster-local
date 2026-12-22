@@ -30,11 +30,26 @@ fn is_allowed_app_url(url: &tauri::Url, local_port: u16) -> bool {
 }
 
 fn external_browser_url(url: &tauri::Url, local_port: u16) -> Option<String> {
-    if matches!(url.scheme(), "http" | "https") && !is_allowed_app_url(url, local_port) {
-        Some(url.to_string())
+    let target = url.as_str();
+    if matches!(url.scheme(), "http" | "https")
+        && !is_allowed_app_url(url, local_port)
+        && !target.bytes().any(|b| {
+            b.is_ascii_control()
+                || b.is_ascii_whitespace()
+                || matches!(b, b'"' | b'\'' | b'<' | b'>')
+        })
+    {
+        Some(target.to_string())
     } else {
         None
     }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn launch_external_browser_command(target: &str) -> Command {
+    let mut command = Command::new("rundll32");
+    command.args(["url.dll,FileProtocolHandler", target]);
+    command
 }
 
 fn read_localhost_only(path: &Path) -> io::Result<bool> {
@@ -657,9 +672,7 @@ fn main() {
                             #[cfg(target_os = "linux")]
                             let _ = Command::new("xdg-open").arg(&target).status();
                             #[cfg(target_os = "windows")]
-                            let _ = Command::new("cmd")
-                                .args(["/C", "start", "", &target])
-                                .status();
+                            let _ = launch_external_browser_command(&target).status();
                         });
                     }
                     false
@@ -736,6 +749,11 @@ mod tests {
                 "https://cardmaster.plaureano.com.evil.example/",
                 Some("https://cardmaster.plaureano.com.evil.example/"),
             ),
+            (
+                "https://plaureano.com/search?a=1&b=2",
+                Some("https://plaureano.com/search?a=1&b=2"),
+            ),
+            ("https://plaureano.com/it's", None),
             ("http://127.0.0.1:8765/", None),
             ("https://cardmaster.plaureano.com/?client=app", None),
             ("https://appleid.apple.com/auth/authorize", None),
@@ -748,6 +766,32 @@ mod tests {
                 "{raw}"
             );
         }
+    }
+
+    #[test]
+    fn external_browser_serialization_escapes_unsafe_input_characters() {
+        let url: tauri::Url = "https://plaureano.com/a b\"<>?a=one two\n&b=2"
+            .parse()
+            .unwrap();
+        let target = super::external_browser_url(&url, 8765).unwrap();
+        assert_eq!(
+            target,
+            "https://plaureano.com/a%20b%22%3C%3E?a=one%20two&b=2"
+        );
+        assert!(!target.bytes().any(|b| b.is_ascii_whitespace()
+            || b.is_ascii_control()
+            || matches!(b, b'"' | b'\'' | b'<' | b'>')));
+    }
+
+    #[test]
+    fn windows_external_browser_command_avoids_shell_parsing() {
+        let target = "https://plaureano.com/search?a=1&b=2|x^y%20z";
+        let command = super::launch_external_browser_command(target);
+        assert_eq!(command.get_program(), "rundll32");
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            ["url.dll,FileProtocolHandler", target]
+        );
     }
 
     #[test]
