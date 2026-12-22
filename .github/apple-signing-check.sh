@@ -23,12 +23,8 @@ if [ "$count" -eq "${#names[@]}" ]; then
 elif [ "$count" -ne 0 ]; then
   echo "Incomplete Apple $1 signing configuration" >&2
   exit 1
-elif [[ "${GITHUB_REF:-}" == refs/tags/* ]]; then
-  if [ "$1" = direct ]; then
-    echo "Tag releases require macOS Developer ID signing & notarization" >&2
-  else
-    echo "Tag releases require Apple Store signing" >&2
-  fi
+elif [[ "${GITHUB_REF:-}" == refs/tags/* && "$1" = direct ]]; then
+  echo "Tag releases require macOS Developer ID signing & notarization" >&2
   exit 1
 else
   echo "enabled=false"

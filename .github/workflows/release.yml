@@ -397,11 +397,16 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          path: release-artifacts
-          merge-multiple: true
+          path: downloaded-artifacts
+      - name: Assemble release assets and unified checksums
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          find downloaded-artifacts -type f ! -name 'SHA256SUMS*' -exec cp -f {} release-assets/ \;
+          (cd release-assets && sha256sum ./* > SHA256SUMS.txt)
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          gh release create "$TAG" release-artifacts/* --generate-notes --title "CardMaster Local $TAG"
+          gh release create "$TAG" release-assets/* --generate-notes --title "CardMaster Local $TAG"

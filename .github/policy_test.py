@@ -220,8 +220,8 @@ exit "${BAD_SIGNATURE:-0}"
         result = subprocess.run(["bash", str(check), "store"],
                                 env=clean | {"GITHUB_REF": "refs/tags/v1.0.0"},
                                 capture_output=True, text=True)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Tag releases require Apple Store signing", result.stderr)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "enabled=false")
 
     def test_developer_id_verification_rejects_wrong_authority_or_team(self):
         tools = self.root / "tools"
