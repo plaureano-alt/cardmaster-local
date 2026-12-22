@@ -225,7 +225,7 @@ body.playing.king-stage-scroll {
 body.king-stage-scroll:not([data-king-floor]) #king-scrollport { bottom: 0; }
 body.king-stage-scroll:not([data-king-floor])::after { display: none; }
 /* Keep the floor notice outside the scrollable game, never over a control. */
-#king-scrollport { position: absolute; inset: 0 0 18px; overflow: auto; touch-action: pan-x pan-y; }
+#king-scrollport { position: absolute; inset: 0 0 18px; overflow: auto; touch-action: manipulation; }
 #king-stage {
   position: relative; /* game docks are stage-local; modal dialogs stay viewport-local */
   display: grid; grid-template-rows: auto 1fr;
@@ -447,7 +447,7 @@ main[data-screen="room"] .note { margin-top: 8px; }
 .setup-header .lobby-help-entry { width: 40px; min-width: 40px; height: 40px; padding: 0; }
 .invite-panel .linkrow { flex-wrap: nowrap; }
 .invite-panel .linkrow input { min-width: 0; flex: 1 1 0; }
-.invite-panel .copy-link { width: 40px; min-width: 40px; height: 40px; padding: 0; }
+.invite-panel .copy-link { flex: none; min-width: 40px; min-height: 40px; padding: 0 8px; }
 .lobby-actions { justify-content: center; }
 main[data-screen="room"] #fTableName::placeholder { color: var(--dim); opacity: 1; }
 @media (max-height: 720px) and (min-width: 521px) {
@@ -851,6 +851,15 @@ input[type="text"]:focus { outline: none; border-color: var(--accent); }
 .av svg { width: 36px; height: 36px; display: block; }
 .av.seat-identity { color: var(--ink); }
 .av.seat-identity > svg { width: 24px; height: 24px; }
+@media (min-width: 640px) and (max-height: 500px) and (orientation: landscape), (max-width: 520px) {
+  main[data-screen="room"] .panel > .ring.seat-setup { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  main[data-screen="room"] .ring .seat { min-height: 46px; padding: 2px; gap: 4px; }
+  main[data-screen="room"] .ring .seat .av { width: 24px; height: 24px; }
+  main[data-screen="room"] .ring .seat .btn.sm { padding-inline: 6px; }
+}
+@media (min-width: 640px) and (max-height: 500px) and (orientation: landscape) {
+  main[data-screen="room"] .panel > .ring.seat-setup { grid-column: 2; grid-row: 1 / 5; }
+}
 .av .identity-star { position: absolute; right: -3px; bottom: -3px; width: 14px; height: 14px;
   display: grid; place-items: center; color: var(--ink); background: var(--panel); border-radius: 3px; }
 .av .identity-star svg { width: 100%; height: 100%; }
@@ -2276,6 +2285,147 @@ body.playing .table-surface .hud-merged .readout-line {
 }
 body.playing .table-surface .hud-merged .contract-badge { flex-wrap: nowrap; }
 
+/* Fitted King owns the visible rectangle. The legacy authored-stage geometry
+ * is kept for tablets, large portrait and below-support touch panning. */
+body.playing[data-king-fit] {
+  padding: var(--king-visible-top, var(--safe-top)) 0 0;
+  --fit-chip: 112px;
+}
+body.playing[data-king-fit] #table {
+  padding: 0 var(--king-visible-right, var(--safe-right)) var(--king-visible-bottom, var(--safe-bottom))
+    var(--king-visible-left, var(--safe-left));
+}
+body.playing[data-king-fit] #table #felt {
+  border-radius: 16px;
+  --cw: var(--fit-chip) !important;
+  --sgap: 4px !important;
+}
+body.playing[data-king-fit] #table #felt .seatg {
+  width: max-content; flex-direction: row; top: 62px !important;
+}
+body.playing[data-king-fit] #table #felt .band-left { left: 8px !important; }
+body.playing[data-king-fit] #table #felt .band-right { right: 8px !important; flex-direction: row-reverse; }
+body.playing[data-king-fit] #table #felt .band-top { top: 7px !important; }
+body.playing[data-king-fit] #table #felt .band-top {
+  width: var(--cw);
+}
+body.playing[data-king-fit] #table #felt .band-top > .stack {
+  position: absolute; right: calc(100% + 4px); top: 3px;
+}
+body.playing[data-king-fit] #table #felt .band-bottom {
+  left: 8px !important; transform: none !important; top: auto !important; bottom: 16px !important;
+}
+body.playing[data-king-fit] #table #felt .king-seat {
+  height: 46px !important; min-height: 0; padding: 2px 3px;
+}
+body.playing[data-king-fit] #table #felt .stack { min-height: 40px; min-width: 40px; }
+body.playing[data-king-fit] #table #felt .roundbanner {
+  --round-top: 10px; --round-width: calc(50% - 156px);
+  left: 64px; transform: none; font-size: var(--sm); padding-inline: 4px;
+}
+body.playing[data-king-fit] #table #felt .king-contract-box {
+  right: 8px; bottom: 8px; width: min(210px, calc(50% - var(--full-fan-half) - 16px));
+  padding: 3px 4px; line-height: 1;
+}
+body.playing[data-king-fit] #table #felt .king-contract-setter b {
+  display: inline-block; vertical-align: bottom; max-width: 100%; overflow: hidden;
+  white-space: nowrap; text-overflow: ellipsis;
+}
+body.playing[data-king-fit="portrait"] #table #felt .band-bottom { bottom: 100px !important; }
+body.playing[data-king-fit="portrait"] #table #felt .roundbanner {
+  --round-top: auto; --round-width: calc(50% - 16px);
+  bottom: 154px; left: 8px;
+}
+body.playing[data-king-fit="portrait"] #table #felt .king-contract-box {
+  bottom: 90px; width: calc(50% - 12px);
+}
+/* The auction uses the inactive cross; leave its measured centre as the
+ * grid anchor. The two side shelves free the entire middle for declaration. */
+body.playing[data-king-fit] #table:has(> .auction-dock) #felt > .trick:not(.trick-exit) {
+  visibility: hidden;
+}
+body.playing[data-king-fit] #table:has(> .auction-dock) #felt .king-contract-box { display: none; }
+body.playing[data-king-fit="portrait"] #table:has(> .auction-dock) #felt > .trick:not(.trick-exit) {
+  top: calc(50% - 10px) !important; transform: translateY(-50%) !important;
+}
+body.playing[data-king-fit="portrait"] #table:has(> .auction-dock) #felt .band-bottom {
+  bottom: 78px !important;
+}
+/* Keep the four speakers in their own lanes, away from the buttons and fan. */
+body.playing[data-king-fit] #felt .king-auction-speech > span {
+  padding: 2px 5px; font-size: 12px; line-height: 16px; white-space: nowrap;
+}
+body.playing[data-king-fit="portrait"] #table #felt[data-phase="auction"] :is(.band-left,.band-right) {
+  top: 57px !important;
+}
+body.playing[data-king-fit="portrait"] #felt :is(.band-left,.band-right) .king-auction-speech {
+  top: calc(100% + 3px); bottom: auto;
+}
+body.playing[data-king-fit="portrait"] #felt :is(.band-left,.band-right) .king-auction-speech::after {
+  top: -4px; transform: rotate(225deg);
+}
+body.playing[data-king-fit="landscape"] #felt .band-bottom .king-auction-speech {
+  left: 50%; bottom: calc(100% + 5px); top: auto; transform: translateX(-50%);
+}
+body.playing[data-king-fit="landscape"] #felt .band-bottom .king-auction-speech::after {
+  left: 15px; top: auto; bottom: -4px; transform: rotate(45deg);
+}
+body.playing[data-king-fit="landscape"] #felt :is(.band-left,.band-right) .king-auction-speech {
+  top: calc(100% + 5px); bottom: auto;
+}
+body.playing[data-king-fit="landscape"] #felt :is(.band-left,.band-right) .king-auction-speech::after {
+  top: -4px; transform: rotate(225deg);
+}
+body.playing[data-king-fit] #table > .auction-dock { position: fixed !important; }
+body.playing[data-king-fit] #table .auc.auction-dock.bid-grid-dock {
+  width: calc(var(--grid-width) + 10px); height: calc(var(--grid-height) + 10px);
+  max-height: none !important;
+}
+body.playing[data-king-fit] #table .bid-grid-dock :is(.auc-controls,.action-buttons) {
+  width: var(--grid-width);
+}
+body.playing[data-king-fit] #table .bid-grid-dock .bid-grid > .pass {
+  grid-column: 1 / -1; width: var(--pass-width);
+}
+body.playing[data-king-fit] #table .bid-grid-dock[data-wide-bids] .bid-grid > .pass {
+  grid-column: span 2;
+}
+body.playing[data-king-fit] #table .bid-grid-dock .bid-grid {
+  grid-template-columns: repeat(var(--grid-cols), 40px);
+  grid-template-rows: repeat(var(--grid-rows), 40px);
+}
+body.playing[data-king-fit="landscape"] #table:has(> .auction-dock) #felt[data-low-felt] .band-top {
+  top: 60px !important; left: 8px !important;
+}
+body.playing[data-king-fit="landscape"] #table:has(> .auction-dock) #felt[data-low-felt] .band-top {
+  transform: none !important; width: max-content;
+}
+body.playing[data-king-fit="landscape"] #table:has(> .auction-dock) #felt[data-low-felt] .band-top > .stack { position: static; }
+body.playing[data-king-fit="landscape"] #table:has(> .auction-dock) #felt[data-low-felt] .band-top .king-auction-speech {
+  left: 50%; top: auto; bottom: calc(100% + 6px); transform: translateX(-50%);
+}
+body.playing[data-king-fit="landscape"] #table:has(> .auction-dock) #felt[data-low-felt] .band-left {
+  top: 114px !important;
+}
+body.playing[data-king-fit="landscape"] #table:has(> .auction-dock) #felt[data-low-felt] .band-left .king-auction-speech {
+  top: -106px; left: 116px; transform: none;
+}
+body.playing[data-king-fit="landscape"] #table:has(> .auction-dock) #felt[data-low-felt] .band-bottom .king-auction-speech {
+  left: 54px; top: auto; bottom: calc(100% + 136px); transform: none;
+}
+body.playing[data-king-fit="landscape"] #table:has(> .bid-grid-dock) #felt[data-low-felt] > .trick:not(.trick-exit) {
+  top: calc(50% - 38px) !important; transform: translateY(-50%) !important;
+}
+body.playing[data-king-fit] #table .auc.auction-dock.compact-actions .action-buttons button {
+  font-size: max(12px, var(--xs)); line-height: 1.1;
+}
+body.playing[data-king-fit] #table .auc.auction-dock.compact-actions[data-paired-actions] .action-buttons {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+body.playing[data-king-fit] #table .auc.auction-dock.measured-actions.declaration-dock :is(.auc-controls,.ownctl) {
+  gap: 4px;
+}
+
 /* Sueca table (wave 3): own felt surface with shared tokens. */
 .sueca-table-surface { display: flex; flex-direction: column; gap: var(--s2); padding: 0 var(--s2) var(--s2); }
 /* Gitea #95: grow inside #table so the felt and ring retain their space. */
@@ -2397,16 +2547,19 @@ body.light .sueca-pts--warn { color: #8A6A00; }
   background: color-mix(in srgb, var(--panel) 92%, transparent); border: 1px solid var(--line);
   border-radius: 8px; padding: 3px 4px; overflow: hidden; color: var(--ink);
 }
+.king-contract-detail {
+  position: absolute; width: 1px; height: 1px; overflow: hidden;
+  clip-path: inset(50%); white-space: nowrap;
+}
 .felt > .king-contract-box {
   position: absolute; right: 16px; bottom: 16px; z-index: 4;
-  box-sizing: border-box; pointer-events: none; display: flex; flex-direction: column;
-  gap: 1px; width: 136px; max-width: calc(100% - 32px); padding: 4px 8px;
+  box-sizing: border-box; pointer-events: none; display: block; text-align: center;
+  width: fit-content; max-width: min(200px, calc(100% - 32px)); padding: 4px 8px;
   color: var(--ink); background: var(--panel); border: 1px solid var(--line);
   border-radius: 8px; box-shadow: var(--shadow); font-size: calc(var(--xs) * var(--ts)); line-height: 1.1;
   overflow-wrap: anywhere;
 }
-/* Below the table floor the shorter felt needs fewer wrapped lines. */
-@media (max-height: 760px) and (orientation: portrait) { .felt > .king-contract-box { width: 150px; } }
+.king-contract-setter { overflow-wrap: anywhere; }
 .sueca-trump-label { font-size: var(--xs); color: var(--dim); font-weight: 600; line-height: 1.1; white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 .sueca-trump-owner { display: block; flex: none; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--xs); line-height: 1.1; }
 .sueca-trump-suit { font-size: 28px; line-height: 1; font-weight: 700; color: var(--suit-black); }
@@ -2465,25 +2618,19 @@ body.cbsuits .sueca-trump-suit[data-suit="S"] { color: var(--cb-spades); }
 .sueca-rematch, .sueca-rematch-note { top: 51%; padding: 8px; box-sizing: border-box; width: min(320px, calc(100% - 24px)); }
 .sueca-rematch p { margin: 0 0 8px; font-size: var(--sm); }
 
-/* #274 landscape: the shared short-landscape grid left Sueca in ONE half-width column
- * (felt 412x104, self seat below the felt). Sueca spans the whole table row; from 667px
- * wide the felt occupies the main column and the bottom frame spans both columns
- * (sueca-geometry.landscapeLayout mirrors this query). Narrower short screens keep the
- * stacked layout and scroll the felt by touch - the stage is never squeezed (#263). */
+/* Sueca owns its bottom frame. The retired #464 strip needs no grid track. */
 @media (max-height: 500px) and (orientation: landscape) {
+  body.playing #table.sueca-table-surface {
+    padding-inline: max(var(--s2), var(--safe-left)) max(var(--s2), var(--safe-right));
+    padding-bottom: max(var(--s2), var(--safe-bottom));
+  }
+  .sueca-stage .sueca-game-over { bottom: 35%; max-height: 64%; padding: 4px 8px; line-height: 1.15; }
+  .sueca-stage .sueca-rematch, .sueca-stage .sueca-rematch-note { top: 67%; }
+  .sueca-stage .sueca-rematch { padding: 4px; }
+  .sueca-stage .sueca-rematch p { margin-bottom: 2px; }
   body.playing .compact-table.sueca-table-surface .sueca-table {
     grid-column: 1 / -1; grid-row: 1 / -1; min-height: 0; min-width: 0;
   }
-}
-@media (max-height: 500px) and (orientation: landscape) and (min-width: 667px) {
-  body.playing .compact-table.sueca-table-surface .sueca-table {
-    display: grid; grid-template-columns: 184px minmax(0, 1fr);
-    grid-template-rows: auto minmax(0, 1fr) auto; column-gap: var(--s2); row-gap: var(--s2);
-    align-content: start;
-  }
-  /* #317: the bottom frame spans both columns in its own last row. */
-  .compact-table .sueca-felt { grid-column: 2; grid-row: 1 / 3; }
-  .compact-table .sueca-chrome { grid-column: 1 / -1; grid-row: 3; }
 }
 
 /* Bridge table (B2 T1): shared tokens only; pair tints are --info (NS) / --accent-deep (EW). */
@@ -2520,34 +2667,23 @@ body.cbsuits .sueca-trump-suit[data-suit="S"] { color: var(--cb-spades); }
 .bridge-review-contract { overflow-wrap: anywhere; }
 .bridge-vul[data-vul="none"] { color: var(--dim); }
 .bridge-vul:not([data-vul="none"]) { color: var(--danger); }
-/* #306: --bridge-extra (set by bridge-table fitStage) is the scroller height the bands leave free;
- * 0 below the designed floor, where the scroller pans by touch. Anchors follow it through calc().
- * #275: KING-class stage. The felt is a fixed-height window (bridge-geometry STAGE_H + borders)
- * onto a stage of designed size; below the floor width the stage scrolls by touch inside it and is
- * never squeezed. Chips, outward stacks and the trick cross are placed by inline anchors. */
+/* The field between the two hands is the allocation, not a scroll window. */
 .bridge-felt {
-  position: relative; flex: none; height: calc(373px + var(--bridge-extra, 0px)); min-height: 0; overflow: auto;
-  -webkit-overflow-scrolling: touch; overscroll-behavior-x: contain; overscroll-behavior-y: auto;
+  position: relative; height: 100%; min-height: 0;
   border: 1px solid var(--line); border-radius: 16px; background: var(--table); padding: 0;
 }
-.bridge-ring { position: relative; width: 100%; min-width: 304px; height: calc(371px + var(--bridge-extra, 0px)); pointer-events: none; }
-/* Everything below the strip and above the hand scrolls together: the 13-card hand stays on screen. */
+.bridge-ring { position: relative; width: 100%; height: 100%; pointer-events: none; overflow: clip; }
 .bridge-scroll {
-  flex: 1 1 auto; min-height: 0; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain;
-  -webkit-overflow-scrolling: touch; display: flex; flex-direction: column; gap: var(--s2);
+  flex: 1 1 0; min-height: 0; min-width: 0;
 }
-.bridge-scroll > * { flex: none; }
-/* #311: matched Last Trick (top-left) / Score (top-right) surfaces: one identical outer box, content centred
- * on both axes, symmetric 8px felt margins. They sit in the click-through ring, so pointer events are restored. */
+/* #311: matched Last Trick and Score controls, now paired in the footer. */
 .bridge-corner {
-  position: absolute; top: 8px; z-index: 3; box-sizing: border-box; width: 68px; height: 52px; margin: 0; padding: 2px 4px;
+  box-sizing: border-box; width: 100%; height: 44px; margin: 0; padding: 2px 4px;
   display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;
   text-align: center; font: inherit; font-size: 11px; line-height: 14px; color: var(--ink);
   border: 1px solid var(--line); border-radius: 10px; background: color-mix(in srgb, var(--panel) 90%, transparent);
   pointer-events: auto; cursor: pointer; overflow: hidden; overflow-wrap: anywhere;
 }
-.bridge-corner-last { left: 8px; }
-.bridge-corner-score { right: 8px; }
 .bridge-corner b { color: var(--dim); font-weight: 700; }
 .bridge-corner-value { color: var(--accent); font-weight: 700; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .bridge-corner:disabled { cursor: default; opacity: .65; }
@@ -3086,25 +3222,143 @@ body.playing .auc.auction-dock.declaration-dock {
   outline: 2px solid var(--accent); outline-offset: -2px;
 }
 
-@media (max-height: 500px) and (orientation: landscape) {
-  /* The shared landscape surface has two HUD columns. Bridge must span both,
-   * and its nonshrinking dummy inventory must not push the hand out of row 1. */
-  .compact-table .bridge-table {
-    position: relative; grid-column: 1 / -1; grid-row: 1;
-    display: grid; min-height: 0; min-width: 0;
-    grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
-    grid-template-rows: auto minmax(0, 1fr) 0 var(--compact-hand-h) auto;
+/* Bridge: north and south hands frame a single measured playing field. */
+.bridge-table { grid-column: 1 / -1; grid-row: 1 / -1; min-width: 0; }
+.bridge-summary { display: flex; gap: 6px; min-width: 0; min-height: 38px; align-items: stretch; }
+.bridge-strip { flex: 1; min-width: 0; }
+.bridge-strip > div { justify-content: center; flex-wrap: nowrap; white-space: nowrap; }
+.bridge-declarer span, .bridge-dummy-head > span:last-child {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.bridge-summary .bridge-calls {
+  max-width: 28%; padding: 2px; overflow: auto; flex-wrap: nowrap;
+  justify-content: flex-start; align-items: center; scrollbar-width: none;
+}
+.bridge-summary .bridge-call { flex: none; white-space: nowrap; }
+.bridge-table .bridge-dummy {
+  display: grid; grid-template-columns: minmax(0,1fr); align-content: center; gap: 4px;
+  padding: 0; max-width: none; width: 100%; background: none; border: 0; box-shadow: none;
+}
+.bridge-dummy-head { min-width: 0; flex-wrap: nowrap; line-height: 1.1; color: var(--dim); }
+.bridge-dummy-head b { color: var(--ink); }
+.bridge-dummy-fan { display: flex; align-items: center; justify-content: center; }
+.bridge-dummy-fan .bridge-dummy-row { display: contents; }
+.bridge-dummy-fan .bridge-dummy-suit { display: none; }
+.bridge-table-surface .bridge-table :is(.bridge-dummy-fan,.bridge-hand) {
+  height: var(--mirror-h); min-height: var(--mirror-h); padding-left: var(--mirror-overlap);
+}
+.bridge-table-surface .bridge-table :is(.bridge-dummy-card,.bridge-cardbtn) {
+  position: relative; width: var(--mirror-w); height: var(--mirror-h);
+  margin: 0 0 0 calc(-1 * var(--mirror-overlap));
+}
+.bridge-table-surface .bridge-table :is(.bridge-dummy-card,.bridge-cardbtn) .card {
+  --cw2: var(--mirror-w); --ch2: var(--mirror-h);
+}
+.bridge-call i, .bridge-dock-call i {
+  display: inline-block; max-width: 6em; vertical-align: bottom;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.bridge-dummy-fan .card .idx { font-size: max(10px,24cqw); min-width: 16px; min-height: 21px; }
+.bridge-dummy-card.tappable .card { box-shadow: 0 0 0 2px var(--accent); }
+.bridge-ring .bridge-play-card, .bridge-ring .bridge-play-card .card {
+  display: block; --cw2: var(--bridge-play-w); --ch2: var(--bridge-play-h);
+}
+.bridge-trick-slot:empty {
+  outline: 1px dashed color-mix(in srgb, var(--line) 85%, transparent);
+  outline-offset: -1px; border-radius: 6px;
+}
+.bridge-table[data-phase="auction"] .bridge-trick { display: none; }
+.bridge-ring .bridge-seat { gap: 0; }
+.bridge-ring[data-small] .bridge-seat { padding: 1px 3px; font-size: 11px; line-height: 13px; }
+.bridge-ring[data-small] .bridge-seat-name { padding-inline: 10px; box-sizing: border-box; }
+.bridge-ring[data-small] .bridge-seat-line { font-size: 10px; }
+.bridge-ring[data-small] .bridge-seat .bot-glyph { display: none; }
+.bridge-ring[data-small] .bridge-seat .compact-glyph { width: 12px; height: 12px; }
+.bridge-ring[data-small] .bridge-seat .compact-identity svg { width: 100%; height: 100%; }
+.bridge-ring[data-small] .bridge-seat-meta { font-size: 10px; gap: 3px; }
+.bridge-ring[data-small] .bridge-pile { display: none; }
+.bridge-ring[data-small] .bridge-stack-count {
+  width: 100%; text-align: center; background: var(--panel); border: 1px solid var(--line);
+  border-radius: 12px; font-size: 11px; line-height: 18px;
+}
+.bridge-ring[data-wings] .bridge-auction-word { top: calc(100% + 3px); left: 50%; transform: translateX(-50%); }
+.bridge-ring[data-wings] :is(.slot-left,.slot-right) .bridge-auction-word { top: auto; bottom: calc(100% + 3px); }
+.bridge-ring[data-wings] .bridge-auction-word > span { padding: 2px 6px; font-size: 12px; line-height: 16px; }
+.bridge-table .bridge-chrome {
+  display: grid; grid-template-columns: 112px 80px minmax(0,1fr) 80px 112px;
+  grid-template-areas: "leave last status score help";
+}
+.bridge-table .bridge-chrome:has(.bridge-claim-btn) {
+  grid-template-columns: 112px 80px minmax(0,1fr) auto 80px 112px;
+  grid-template-areas: "leave last status claim score help";
+}
+.bridge-chrome .bridge-corner { position: static; width: 100%; height: 44px; border-radius: var(--radius); gap: 0; }
+.bridge-chrome .bridge-corner-last { grid-area: last; }
+.bridge-chrome .bridge-corner-score { grid-area: score; }
+.bridge-table-surface .bridge-chrome .bridge-bottom-status { grid-area: status; }
+.bridge-chrome .bridge-claim-btn { grid-area: claim; }
+.bridge-chrome .bridge-leave { grid-area: leave; }
+.bridge-chrome .bridge-help-btn { grid-area: help; }
+.bridge-bidbox .bridge-bid-grid { display: grid; gap: 2px; }
+.bridge-bidbox .bridge-bid-row { display: grid; grid-template-columns: repeat(7,minmax(40px,1fr)); gap: 2px; }
+.bridge-bidbox .bridge-bidbtn { padding: 0 1px; white-space: nowrap; font-size: 13px; }
+.bridge-bidbox[data-tight] {
+  display: grid; grid-template-columns: repeat(4,minmax(40px,1fr)); padding: 3px; gap: 2px;
+}
+.bridge-bidbox[data-tight] :is(.bridge-bid-head,.bridge-bid-special) { display: contents; }
+.bridge-bidbox[data-tight] .bridge-bid-head b, .bridge-bidbox[data-tight] .bridge-dock-calls { display: none; }
+.bridge-bidbox[data-tight] .bridge-bid-grid { grid-column: 1 / -1; grid-row: 1; }
+.bridge-bidbox[data-tight] .bridge-bid-close { order: 2; min-width: 40px; font-size: 12px; padding: 0; }
+.bridge-bidbox[data-tight] .bridge-bid-explain {
+  position: fixed; left: var(--tip-left); top: var(--tip-top); width: var(--tip-width); height: var(--tip-height);
+  min-height: 0; overflow: auto; background: var(--panel); color: var(--ink); font-size: 12px; text-align: center;
+}
+.bridge-bidbox[data-tight] .bridge-bid-explain[data-empty] { display: none; }
+.bridge-bidbox[data-wide] {
+  width: 426px; display: grid; grid-template-columns: repeat(10,40px); grid-auto-rows: 40px;
+  padding: 2px; gap: 2px; overflow: visible;
+}
+.bridge-bidbox[data-wide] :is(.bridge-bid-grid,.bridge-bid-row) { display: contents; }
+.bridge-bidbox[data-wide] .bridge-bid-row .bridge-bidbtn { order: var(--bid-order); }
+.bridge-bidbox[data-wide] .bridge-bid-special .bridge-bidbtn { order: 35; }
+.bridge-bidbox[data-wide] .bridge-bid-close { order: 36; grid-column: span 2; }
+.bridge-bidbox[data-wide] .bridge-bidbtn, .bridge-bidbox[data-wide] .bridge-bid-close { font-size: 12px; padding: 0; }
+.compact-table .bridge-table { gap: 4px; }
+.compact-table .bridge-strip { font-size: 11px; gap: 2px; }
+.compact-table .bridge-strip > div { padding: 2px; min-height: 24px; gap: 2px; }
+.compact-table .bridge-strip .bridge-contract > b, .compact-table .bridge-declarer > b { display: none; }
+.compact-table .bridge-summary .bridge-calls { gap: 2px; max-width: 150px; }
+.compact-table .bridge-summary .bridge-call i { max-width: 40px; }
+.compact-table .bridge-summary .bridge-call:nth-last-child(n+3) { display: none; }
+.compact-table .bridge-call { padding: 0 3px; min-height: 24px; font-size: 11px; }
+.compact-table .bridge-chrome { gap: 4px; }
+.compact-table .bridge-chrome :is(.btn,.bridge-corner) { font-size: 11px; min-height: 40px; height: 40px; line-height: 13px; padding: 1px 3px; }
+.compact-table .bridge-table .bridge-hand { flex: none; --compact-fan-step: min(28px, calc((100% - 48px) / 12)); }
+@media (max-width: 559px) {
+  .bridge-table .bridge-summary { min-height: 56px; }
+  .bridge-table .bridge-chrome, .bridge-table .bridge-chrome:has(.bridge-claim-btn) {
+    grid-template-columns: repeat(4,minmax(0,1fr));
+    grid-template-areas: "status status status status" "leave last score help"; row-gap: 2px;
   }
-  .compact-table .bridge-strip { grid-column: 1 / -1; grid-row: 1; }
-  /* #310: Leave/Help are the bottom frame, their own last row below the hand. */
-  .compact-table .bridge-chrome { grid-column: 1 / -1; grid-row: 5; min-width: 0; }
-  /* #275: felt, history and dummy are ONE scroller (floor + touch scroll, never squeezed); the hand stays in its own track. */
-  .compact-table .bridge-scroll { grid-column: 1 / -1; grid-row: 2 / 4; min-height: 0; min-width: 0; }
-  .compact-table .bridge-calls { max-height: 40px; overflow: auto; flex-wrap: nowrap; justify-content: start; max-width: 100%; }
-  .compact-table .bridge-call { flex: none; }
-  .compact-table .bridge-dummy { min-height: 0; min-width: 0; max-width: 100%; }
-  /* A fixed final track, not a flow row after the four 40px dummy suits. */
-  .compact-table .bridge-hand { grid-column: 1 / -1; grid-row: 4; min-width: 0; }
+  .bridge-table .bridge-chrome:has(.bridge-claim-btn) {
+    grid-template-columns: repeat(5,minmax(0,1fr));
+    grid-template-areas: "status status status status status" "leave last claim score help";
+  }
+  .bridge-table-surface .bridge-table .bridge-chrome .bridge-bottom-status { min-height: 20px; font-size: 12px; }
+  .bridge-table .bridge-summary .bridge-calls { max-width: 76px; flex-direction: column; max-height: 56px; }
+  body.playing #table.bridge-table-surface { padding-inline: 4px; }
+  .bridge-table .bridge-strip > div { font-size: 10px; white-space: normal; text-align: center; line-height: 12px; }
+}
+@media (max-height: 500px) and (orientation: landscape) {
+  body.playing #table.bridge-table-surface {
+    padding-inline: max(6px,var(--safe-left)) max(6px,var(--safe-right));
+    padding-bottom: max(3px,var(--safe-bottom));
+  }
+  .compact-table .bridge-table { grid-column: 1 / -1; grid-row: 1 / -1; gap: 3px; }
+  .compact-table .bridge-summary { min-height: 26px; }
+  .compact-table .bridge-summary .bridge-call { min-height: 20px; }
+  .compact-table .bridge-table .bridge-dummy { gap: 2px; }
+  .compact-table .bridge-dummy-head { min-height: 14px; font-size: 11px; }
 }
 
 /* #267: one measured, right-anchored column. Reading/history furniture has
@@ -3756,3 +4010,77 @@ body.playing #table .auc.auction-dock.action-emphasis .rung.cur { border-color: 
 :is(.king-sheet, .sheet-ov .sheet, .ov.sheet-ov .sheet, .ov.sheet-ov.open .sheet, .ov.help .sheet, .ov.help.open .sheet, .ov.winners-ov .sheet, .ov.rematch-ov .sheet, .help-sheet, .endgame, .sueca-sheet, .sueca-help-sheet, .sueca-choose-sheet, .sueca-game-over, .bridge-sheet, .bridge-help-sheet, .bridge-game-over) .btn { border-radius: 999px; }
 body.light :is(.king-sheet, .sheet-ov .sheet, .ov.sheet-ov .sheet, .ov.sheet-ov.open .sheet, .ov.help .sheet, .ov.help.open .sheet, .ov.winners-ov .sheet, .ov.rematch-ov .sheet, .help-sheet, .endgame, .sueca-sheet, .sueca-help-sheet, .sueca-choose-sheet, .sueca-game-over, .bridge-sheet, .bridge-help-sheet, .bridge-game-over) { background: var(--home-paper); }
 /* End #518 */
+
+html {
+  -webkit-text-size-adjust: 100%; text-size-adjust: 100%;
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+}
+body.playing :is(button, [role="button"], .card) { touch-action: manipulation; }
+#lan-interface { width: 100%; min-width: 0; max-width: 100%; }
+.setup-share-controls { grid-template-columns: minmax(0, 1fr); }
+@media (pointer: coarse), (max-width: 520px), (max-height: 500px) and (orientation: landscape) {
+  /* Keep the WebKit focus threshold even in compact forms with a local font shorthand. */
+  :is(input:not([type]), input[type="text"], input[type="email"], input[type="password"],
+      input[type="search"], input[type="url"], input[type="tel"], input[type="number"], textarea, select) {
+    font-size: max(16px, var(--ui)) !important;
+  }
+  body {
+    --overlay-t: max(var(--appbar-bottom, 0px), var(--visible-top, var(--safe-top)));
+    --overlay-r: max(12px, var(--visible-right, var(--safe-right)));
+    --overlay-b: var(--visible-bottom, var(--safe-bottom));
+    --overlay-l: max(12px, var(--visible-left, var(--safe-left)));
+  }
+  #ov.open, .sueca-help-ov, .bridge-help-ov {
+    padding: var(--overlay-t) var(--overlay-r) var(--overlay-b) var(--overlay-l);
+  }
+  :is(dialog.lobby-help, dialog.cm-list-overlay, dialog.cm-bots) {
+    inset: var(--overlay-t) var(--overlay-r) var(--overlay-b) var(--overlay-l);
+  }
+  #ov #modal, :is(dialog.lobby-help, dialog.cm-list-overlay, dialog.cm-bots, 
+    .sueca-help-sheet, .bridge-help-sheet, .ov .sheet) {
+    max-width: min(100%, calc(100vw - var(--overlay-l) - var(--overlay-r)));
+    max-height: calc(100dvh - var(--overlay-t) - var(--overlay-b) - 16px);
+  }
+}
+@media (min-width: 640px) and (max-height: 500px) and (orientation: landscape), (max-width: 520px) {
+  main[data-screen="home"]:not([hidden]), main[data-screen="room"]:not([hidden]) { padding-block: 6px; }
+  .home-bulletin, .home-bulletin .home-menu, .home-quick-play { gap: 8px; }
+  main[data-screen="home"] .home-bulletin > .panel { padding: 10px; }
+  .home-bulletin .panel:has(.home-clips:empty) { display: none; }
+  .home-bulletin .home-heading { margin-bottom: 6px; }
+  .home-bulletin .home-manuals { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+  .home-bulletin .home-manual { padding: 6px; }
+  main[data-screen] > .home-screen-hint { position: static; margin-top: 6px; }
+  main[data-screen="room"] > .home-screen-hint { display: none; }
+  .home-bulletin .panel .btn.big { margin: 0; min-height: 44px; padding: 6px; }
+  .home-bulletin .home-quick-play, .home-bulletin .panel .btn[data-act="play-online"] { margin-top: 8px; }
+  main[data-screen="room"] > .panel {
+    display: grid; grid-template-columns: minmax(0, 1fr);
+    column-gap: 14px; row-gap: 4px; align-items: center; padding: 8px 12px;
+  }
+  main[data-screen="room"] > .panel > * { min-width: 0; grid-column: 1; margin-block: 0; }
+  main[data-screen="room"] .setup-header { gap: 4px; }
+  main[data-screen="room"] .setup-header .title, main[data-screen="room"] .linkrow { margin: 0; }
+  main[data-screen="room"] .room-ranked-banner { padding: 2px; font-size: var(--sm); }
+  main[data-screen="room"] .panel > .lobby-actions { margin-top: 0 !important; }
+  main[data-screen="room"] input { padding: 6px; margin-top: 0; }
+  main[data-screen="room"] .setup-share-controls:has(.invite-qr) {
+    grid-template-columns: minmax(0, 35%) minmax(0, 1fr); gap: 4px 8px; align-items: center;
+  }
+  main[data-screen="room"] .setup-share-controls:has(.invite-qr) > * { grid-column: 2; margin: 0; min-width: 0; }
+  main[data-screen="room"] .setup-share-controls:has(.invite-qr) > .invite-qr { grid-column: 1; grid-row: 1 / 6; }
+  main[data-screen="room"] .setup-share-controls :is(p, label) { font-size: var(--xs); }
+}
+@media (min-width: 640px) and (max-height: 500px) and (orientation: landscape) {
+  main[data-screen="home"]:not([hidden]):has([data-act="play-online"]),
+  main[data-screen="room"]:not([hidden]) { max-width: 100%; }
+  .home-bulletin:has([data-act="play-online"]), main[data-screen="room"] > .panel {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+  .home-bulletin > .panel:has([data-act="play-online"]) { grid-row: span 2; align-content: center; }
+  main[data-screen="room"] .panel > .lobby-actions { grid-column: 2; grid-row: 5; }
+  main[data-screen="room"] .setup-header [data-row="name"] { flex-basis: 130px; }
+}

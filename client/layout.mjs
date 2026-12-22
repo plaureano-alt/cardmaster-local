@@ -22,7 +22,29 @@
 //
 // No DOM: importable from plain node (`node client/test.mjs`).
 
-import { phoneFan } from './phone-fan.mjs';
+import { compactFan, phoneFan } from './phone-fan.mjs';
+
+/** Inner felt coordinates. Two 44×62 faces plus their borders and a 6px
+ * gutter; stagger the middle pair horizontally when the hand needs room. */
+export function kingCompactLayout(width, height, landscape) {
+  const fan = compactFan(width);
+  const w = fan.cardWidth + 2, h = fan.cardHeight + 2, pitch = w + 6;
+  // Centre between the actual top and bottom chip edges. Preserve clearance
+  // above the lifted hand even when it requires staggering the middle pair.
+  const centre = (height + 53 - (landscape ? 62 : 146)) / 2;
+  const end = height - (landscape ? 82 : 210);
+  const start = Math.max(landscape ? 56 : 120, 2 * centre - end);
+  const stagger = end - start < 2 * h + 6;
+  const crossW = (stagger ? 4 : 3) * pitch - 6;
+  const crossH = stagger ? Math.max(h, end - start) : 2 * h + 6;
+  const cross = { x: (width - crossW) / 2, y: Math.max(start, centre - crossH / 2), w: crossW, h: crossH };
+  const slot = (x,y) => ({ x,y,w,h });
+  const slots = {
+    top: slot(pitch, 0), bottom: slot(stagger ? 2*pitch : pitch, crossH-h),
+    left: slot(0, (crossH-h)/2), right: slot(crossW-w, (crossH-h)/2),
+  };
+  return { fan, cross, slots };
+}
 
 /** Felt reference size the frozen budget is expressed against (table-v0). */
 export const FELT_REF = Object.freeze({ width: 960, height: 640 });

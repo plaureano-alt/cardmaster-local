@@ -18,6 +18,7 @@ export function kingLayoutCache() {
   const feltProperties = ['--cw', '--tw', '--th', '--lt-s', '--fh', '--fi-side',
     '--score-tot', '--score-run'];
   return {
+    clear() { entry = null; },
     save(key, felt) {
       const nodes = selectors.map(s => [...felt.querySelectorAll(s)]);
       if (nodes[0].length !== 4 || nodes[1].length !== 1 || nodes[2].length !== 4) return;
@@ -214,8 +215,30 @@ export function kingPlayedEnvelope(felt, overlap, count = 13) {
   }
 }
 
+/** The popup clones the miniature. Scale its positions from the fitted slots,
+ * including the staggered arrangement on particularly short allocations. */
+function writeCross(box, width, height, slots, scale) {
+  box.style.width = `${width * scale}px`;
+  box.style.height = `${height * scale}px`;
+  for (const [name, r] of Object.entries(slots)) {
+    const slot = box.querySelector(`[data-slot="${name}"]`);
+    if (slot) Object.assign(slot.style, { left: `${r.x * scale}px`, top: `${r.y * scale}px`,
+      width: `${r.w * scale}px`, height: `${r.h * scale}px` });
+  }
+}
+
 /** Fit the reserved slot envelope symmetrically between the four seats. */
 export function fitKingPlayedCards(felt, trick, geometry, envelope = null) {
+  if (geometry.cross) {
+    const { cross, slots, fan } = geometry;
+    Object.assign(trick.style, { left: `${cross.x}px`, top: `${cross.y}px`, bottom: 'auto', transform: 'none' });
+    writeCross(trick, cross.w, cross.h, slots, 1);
+    for (const mini of felt.querySelectorAll('.last-trick .trick-box,.furniture-pop .trick-box'))
+      writeCross(mini, cross.w, cross.h, slots, 36 / slots.top.w);
+    felt.style.setProperty('--tw', `${fan.cardWidth}px`);
+    felt.style.setProperty('--th', `${fan.cardHeight}px`);
+    return { w: fan.cardWidth, h: fan.cardHeight };
+  }
   const chips = Object.fromEntries(['left', 'right', 'top', 'bottom'].map(b =>
     [b, felt.querySelector(`.band-${b} .chip.king-seat`)?.getBoundingClientRect()]));
   if (Object.values(chips).some(r => !r?.width)) return null;

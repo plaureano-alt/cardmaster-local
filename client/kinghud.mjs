@@ -148,18 +148,17 @@ export function contractBoxMarkup(model = {}, nameOf = (s) => `#${s + 1}`) {
     ? `<b>${esc(nameOf(seat))}</b>` : unavailableSetterMarkup();
   const choice = { accept: 'ctx.choice.accept', cartear: 'ctx.choice.cartear',
     frustrado: 'ctx.choice.frustrado', nulos: 'ctx.choice.nulos' }[model.beneficiado_choice];
-  const key = kind === 'festa_down' ? 'king.nulls' : kind === 'frustrado' ? 'ctx.frustrated'
-    : kind === 'festa_no_trump' ? 'ctx.no_trump' : 'ctx.trump';
-  const params = key === 'ctx.trump' ? ` data-p='${esc(JSON.stringify({ s: suitGlyph(model.trump) }))}'` : '';
-  return `<section class="king-contract-box" data-anchor="king-contract" data-contract="${esc(kind)}" data-al="king.contract_box">`
-    + '<b data-t="king.contract_box"></b>'
-    + `<span data-t="${key}"${params}></span>`
+  const mark = kind === 'festa_down' ? '<b data-t="king.nulls"></b>'
+    : kind === 'frustrado' ? '<b data-al="ctx.frustrated">👑</b>'
+    : kind === 'festa_no_trump' ? '<b data-t="king.nt"></b>' : `<b>${esc(suitGlyph(model.trump))}</b>`;
+  return `<section class="king-contract-box" data-anchor="king-contract" data-contract="${esc(kind)}" data-al="king.contract_box" aria-describedby="king-contract-detail">`
+    + `${mark} <span data-t="king.by"></span> <span class="king-contract-setter">${setter}</span></section>`
+    + '<span class="king-contract-detail" id="king-contract-detail">'
     + (kind === 'frustrado' ? '<b>4−3−3−3</b>' : '')
-    + `<span class="king-contract-setter"><span data-t="king.set_by"></span> ${setter}</span>`
     + (choice ? `<span data-t="${choice}"></span>` : '')
     + (['festa', 'festa_up', 'festa_no_trump'].includes(kind) && Number.isInteger(model.first_leader)
       ? `<span data-t="auc.opening_leader" data-p='${esc(JSON.stringify({ who: nameOf(model.first_leader) }))}'></span>` : '')
-    + '</section>';
+    + '</span>';
 }
 
 /** Persistent badge alongside the round readout, outside playable felt slots. */

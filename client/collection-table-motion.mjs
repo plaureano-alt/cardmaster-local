@@ -1,10 +1,11 @@
-import { patchTable, motionTokens } from './table-motion.mjs';
+import { patchTable, motionTokens, seatMotion } from './table-motion.mjs';
 import { slotForSeat } from './layout.mjs';
 import { afterAnimations, reducedTrickMotion, trickPresentation } from './trick-presentation.mjs';
 import { cardFlights, FLIGHT_MS } from './card-flight.mjs';
 
 /** Shared Sueca/Bridge CSS collection lifecycle. Model/input stay wire-owned. */
 export function collectionTableMotion({ doc, host, game, render, later, clearLater, flight = null, animationClock = null }) {
+  const moveSeats = seatMotion(doc, host, `.${game}-seat`);
   const tracked = new WeakSet();
   const track = (animation) => {
     if (animationClock && animation && !tracked.has(animation)) {
@@ -87,6 +88,7 @@ export function collectionTableMotion({ doc, host, game, render, later, clearLat
     /** Call after the final patch of a render; starts held flights once not blocked. */
     afterRender() {
       flights?.launch(queue.blocked);
+      moveSeats();
       for (const animation of flights?.animations || []) track(animation);
     },
     win(seat, plays) { queue.win({ seat, identity: ++sequence }, toPlays(plays)); },

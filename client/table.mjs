@@ -25,7 +25,9 @@
 import { seatRatingText, tableClock } from './local-features.mjs';
 import { fitKingBadgeRows, fitKingPlayerBoxes, fitKingPlayedCards, kingLayoutCache, kingPlayedEnvelope } from './king-player-layout.mjs';
 import { botLevelKey, botNameKey, chipIdentity } from './table-list.mjs';
-import { kingDeviceViewport, kingStageViewport, syncKingStage } from './stage-floor.mjs';
+import { kingDeviceViewport, kingPlayViewport, syncKingStage } from './stage-floor.mjs';
+import { measurePlayViewport } from './play-viewport.mjs';
+import { compactFan } from './phone-fan.mjs';
 import { contractModel, contractBadgeMarkup, contractBoxMarkup } from './kinghud.mjs';
 import { createKingTurnMessages } from './king-turn-message.mjs';
 import { emptyTrickMemory, foldLastTrick } from './last-trick.mjs';
@@ -69,6 +71,7 @@ import {
   phoneVarScale,
   playChromeHeight,
   shortVars,
+  kingCompactLayout,
   trickGeometry,
   minClearInset,
   negativeTargets,
@@ -84,7 +87,7 @@ import {
 } from './layout.mjs';
 import { displayName, esc, translate } from './shell.mjs';
 import { resolvePlayerIdentities, seatIndex } from './player-identity.mjs';
-import { patchTable, flyCard } from './table-motion.mjs';
+import { patchTable, flyCard, seatMotion } from './table-motion.mjs';
 import { trickPresentation, afterAnimations } from './trick-presentation.mjs';
 import { stateAnnouncement } from './state-announcement.mjs';
 import { disableTransportControls, transportActionBlocked } from './transport-controls.mjs';
@@ -1272,15 +1275,14 @@ export function seatForSlot(view, slotName, you = Number(view.you), seats = Numb
  * phone reference emits its own thumb tier). Only codes in `state.legal`
  * are clickable (data-act="play").
  * @param {Record<string, unknown>} view
- * @param {{phone?: boolean, short?: boolean, viewportW?: number}} [opts]
+ * @param {{phone?: boolean, short?: boolean, viewportW?: number, fitted?: string}} [opts]
  * @returns {string}
  */
 export function fanMarkup(view, opts = {}) {
   const hand = view.hand || [];
-  // The overlap must use the rendered card tier: short boxes keep 75px
-  // cards (45px step, 615px fan), not the portrait 52px tier's 26px step.
-  // Portrait phones still derive their overlap from the 320..390px box.
-  const fan = fanLayout(hand.length, opts.short
+  // Before attachment reserve the same compact tier that the measured
+  // pass will use. Other tiers retain their released overlap.
+  const fan = opts.fitted ? compactFan(Number(opts.viewportW) - 2, hand.length) : fanLayout(hand.length, opts.short
     ? Number(opts.viewportW)
     : opts.phone
       ? phoneRefFor(Number(opts.viewportW) || PHONE_REF.width).width
@@ -1646,7 +1648,7 @@ export function feltMarkup(view, opts = {}) {
       score: ['labels', 'sum', 'static'].includes(opts.scoreFlight?.stage) ? opts.scoreFlight : null })
     + dropStripMarkup(view)
     + roundBannerMarkup(view, { params: opts.banner || null })
-    + fanMarkup(view, { phone, short: shortBox, viewportW: opts.viewportW })
+    + fanMarkup(view, { phone, short: shortBox, viewportW: opts.viewportW, fitted: opts.fitted })
     + '</div>';
 }
 
@@ -1854,8 +1856,8 @@ export function roundBannerMarkup(view, opts = {}) {
   const p = esc(JSON.stringify(params));
   return `<div class="roundbanner" data-anchor="roundbanner" role="status" aria-hidden="true"`
     + ` data-a="${esc(params.a)}" data-b="${esc(params.b)}"`
-    + ` style="top:${round2(zone.banner.top)}px; height:${round2(zone.banner.height)}px;`
-    + ` max-width:${round2(zone.banner.maxWidth)}px">`
+    + ` style="top:var(--round-top, ${round2(zone.banner.top)}px); height:${round2(zone.banner.height)}px;`
+    + ` max-width:var(--round-width, ${round2(zone.banner.maxWidth)}px)">`
     + `<span data-t="round.banner" data-p='${p}'></span></div>`;
 }
 
@@ -1943,6 +1945,7 @@ export function mountTable(ctx) {
   const C = { ...ctx };
   let furnitureHold = null;
   const restingLayout = kingLayoutCache();
+  const moveSeats = seatMotion(C.doc, C.host, '.seatg');
   let contractRest = null;
   let contractFanOverlap = 0;
   /** the King HUD handed over by attach(); it owns the K1/K3 overlays */
@@ -2101,12 +2104,12 @@ export function mountTable(ctx) {
   /** Device tier and minimum authored extent are independent inputs. */
   function viewport() {
     const { width: w, height: h } = kingDeviceViewport(C.doc);
-    const stage = w && h ? kingStageViewport(w, h) : null;
+    const stage = w && h ? kingPlayViewport(w, h) : null;
     const minimum = { width: stage?.viewportW || w, height: stage?.viewportH || h };
     // The short renderer survives expansion; the wide-portrait gap instead
     // enters the measured tablet floor. Never infer either from compact-table.
     return { viewportW: isShortBox(w, h) ? w : minimum.width,
-      viewportH: isShortBox(w, h) ? h : minimum.height, minimum };
+      viewportH: isShortBox(w, h) ? h : minimum.height, minimum, fitted: stage?.profile };
   }
 
   /**
@@ -2327,6 +2330,7 @@ export function mountTable(ctx) {
     // resize. Reapply the SAME complete layout before measuring flight ends.
     applyFit();
     animateNewCards();
+    moveSeats();
     animateScore();
     if (tableClock(C.client)) {
       for (const cell of C.host.querySelectorAll('.score-cell-changed')) {
@@ -2851,7 +2855,17 @@ export function mountTable(ctx) {
     C.beforeFit?.();
     const deviceWindow = C.doc && C.doc.defaultView;
     if (!deviceWindow || typeof deviceWindow.innerWidth !== 'number') return;
-    syncKingStage(C.doc, true);
+    const stage = syncKingStage(C.doc, true);
+    const visible = stage?.profile && measurePlayViewport(C.doc, C.host);
+    // The outer grid owns the safe rectangle; its actual inner felt below is
+    // the authoritative allocation. Never counteract intentional pinch zoom.
+    if (visible && visible.visualScale === 1) {
+      const body = C.doc.body.style;
+      body.setProperty('--king-visible-top', `${visible.top}px`);
+      body.setProperty('--king-visible-bottom', `${visible.layoutHeight - visible.bottom}px`);
+      body.setProperty('--king-visible-left', `${visible.left}px`);
+      body.setProperty('--king-visible-right', `${visible.layoutWidth - visible.right}px`);
+    }
     const size = viewport();
     // Fit the authored viewport, retaining the device's short renderer.
     const win = { innerWidth: size.viewportW, innerHeight: size.viewportH };
@@ -2921,6 +2935,43 @@ export function mountTable(ctx) {
     felt.style.height = `${round2(portraitBox ? fit.availH : fit.boxH)}px`;
     felt.setAttribute('data-scale', String(round2(scale)));
     const hand = felt.querySelector('.hand');
+    if (stage?.profile && felt.clientWidth && felt.clientHeight && C.doc.body.classList.contains('playing')) {
+      // A fitted surface has no authored-stage cache. Rebuild from the current
+      // allocation on rotation, inset changes and keyed DOM reconciliation.
+      restingLayout.clear();
+      contractRest = null;
+      const width = felt.clientWidth;
+      const compact = kingCompactLayout(width, felt.clientHeight, shortBox);
+      felt.style.setProperty('--fit-chip', `${shortBox ? 112 : Math.min(112, Math.floor((width - 150) / 2) - 8)}px`);
+      felt.style.setProperty('--full-fan-half', `${compact.fan.width / 2}px`);
+      felt.toggleAttribute('data-low-felt', shortBox && felt.clientHeight < 268);
+      felt.style.setProperty('--compact-fan-step', `${compact.fan.step}px`);
+      felt.style.setProperty('--fi-top', '8px');
+      felt.style.setProperty('--fi-side', '8px');
+      felt.style.setProperty('--fb', '8px');
+      if (hand) {
+        const fan = compactFan(width, Number(hand.getAttribute('data-count')));
+        hand.style.setProperty('--fanov', `${fan.overlap}px`);
+        for (const k of ['step','overlap','width']) hand.setAttribute(`data-${k}`, String(fan[k]));
+      }
+      for (const group of felt.querySelectorAll('.seatg')) {
+        group.style.removeProperty('width');
+        group.style.removeProperty('flex-direction');
+        const chip = group.querySelector('.chip');
+        chip?.classList.remove('king-name-wrap');
+        chip?.style.removeProperty('height'); // #189 may have set an inline !important in fallback.
+      }
+      fitKingBadgeRows(felt);
+      const trick = liveTricks(felt)[0];
+      if (trick) trickGrowth = { felt, key: 'king-playing', scale: 1,
+        size: fitKingPlayedCards(felt, trick, compact) };
+      positionFurniture(felt, 1);
+      return;
+    }
+    felt.style.removeProperty?.('--compact-fan-step');
+    felt.style.removeProperty?.('--fit-chip');
+    felt.style.removeProperty?.('--full-fan-half');
+    felt.removeAttribute?.('data-low-felt');
     if (hand) {
       const fan = fanLayout(Number(hand.getAttribute('data-count')), portraitBox
         ? phoneRefFor(viewportW).width : shortBox ? fit.feltW : FELT_REF.width);
@@ -3178,7 +3229,9 @@ export function mountTable(ctx) {
     // Measure both before committing either mode: a long name or obstacle on
     // one side must never leave the opposite corner in a different mode.
     for (const { panel } of twins) panel.classList.remove('off');
-    const fits = readableCross && twins.every(({ panel }) => fitFurniture(toFelt(panel.getBoundingClientRect()), area, blocks));
+    const fitted = C.doc.body?.hasAttribute?.('data-king-fit');
+    if (fitted) felt.style.setProperty('--fi-side', '8px');
+    const fits = !fitted && readableCross && twins.every(({ panel }) => fitFurniture(toFelt(panel.getBoundingClientRect()), area, blocks));
     for (const { panel, icon } of twins) {
       panel.classList[fits ? 'remove' : 'add']('off');
       panel.setAttribute('aria-hidden', String(!fits));
@@ -3195,6 +3248,12 @@ export function mountTable(ctx) {
   function positionContractBox(felt, bounds, toFelt) {
     const box = felt.querySelector('.king-contract-box');
     if (!box) return;
+    if (C.doc.body?.hasAttribute?.('data-king-fit')) {
+      // Compact profiles reserve the right lane even after cards leave the fan.
+      for (const edge of ['left','right','top','bottom']) box.style.removeProperty(edge);
+      box.removeAttribute('data-layout-conflict');
+      return;
+    }
     const obstacles = [...C.host.querySelectorAll('.felt .seatg, .felt .chip, .felt .stack, .felt .ifbox, .felt .hand, .felt .trick .slot, .felt .last-trick, .felt .ifbox-icon, .felt .played-penalties, .felt .furniture-pop.on, .seat-identity-popover:popover-open, .auction-dock:not(.off), .auc-chip, .declaration-dock')]
       .filter(el => el.getClientRects().length && !el.classList.contains('off'))
       .map(el => {
@@ -3238,7 +3297,8 @@ export function mountTable(ctx) {
     const obstacles = [...felt.querySelectorAll('.chip, .stack, .ifbox, .hand, .slot, .auction-dock, .last-trick, .ifbox-icon, .king-contract-box')]
       .filter((el) => el.getClientRects().length && !el.classList.contains('off'))
       .map((el) => toFelt(el.getBoundingClientRect()));
-    const inset = Math.max(16, parseFloat(felt.style.getPropertyValue('--fi-side')) || 16);
+    const inset = C.doc.body?.dataset?.kingFit === 'portrait' ? 4
+      : Math.max(16, parseFloat(felt.style.getPropertyValue('--fi-side')) || 16);
     const find = (w, h, extra = []) => {
       // Scan whole pixels: the fixed cross and seat can leave a clearance
       // narrower than the former 4px step for the expanded phone panel.
@@ -3292,8 +3352,15 @@ export function mountTable(ctx) {
     applyFit();
   }
 
-  /** @returns {void} debounced resize/orientationchange wiring */
+  function refit() {
+    const merged = mergedHUD({ ...viewport(), ...measureChromeBands() });
+    if (Boolean(C.host.querySelector('.hud-merged')) !== merged) render();
+    else applyFit();
+  }
+
+  /** Standalone mounts retain their own debounced resize/orientation wiring. */
   function wireResize() {
+    if (C.coordinated) return applyFit();
     const win = C.doc && C.doc.defaultView;
     if (!win || typeof win.addEventListener !== 'function') return;
     let timer = null;
@@ -3306,10 +3373,7 @@ export function mountTable(ctx) {
         // Reconcile only when crossing the tight-wide budget. Ordinary
         // refits retain the existing no-repaint path; patchTable preserves
         // the live felt, fan and furniture when the controls must move.
-        const merged = mergedHUD({ ...viewport(), ...measureChromeBands() });
-        if (Boolean(C.host.querySelector('.hud-merged')) !== merged) render();
-        else if (win.innerHeight > win.innerWidth) applyFitPhone();
-        else applyFit();
+        refit();
       }, 80);
     };
     win.addEventListener('resize', onResize);
@@ -3684,7 +3748,7 @@ export function mountTable(ctx) {
   render();
   furnitureHold = mountFurnitureHold(C.host);
   return {
-    render, view, attach, fit: applyFit, refit: applyFit, openHelp, closeHelp, setSheet, sheet, current, sheetOpen,
+    render, view, attach, fit: applyFit, refit, openHelp, closeHelp, setSheet, sheet, current, sheetOpen,
     // P4a handles: the pins and the shell drive these exactly as the felt does.
     openRound, resumeSeat,
     /** @returns {{banner: {a:number,b:number}|null, bannerIndex: number|null,

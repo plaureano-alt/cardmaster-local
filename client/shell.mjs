@@ -17,6 +17,7 @@
 // No colors here: every visual value is a CSS custom property (styles.css).
 
 import { syncKingStage } from './stage-floor.mjs';
+import { observePlayViewport } from './play-viewport.mjs';
 import { gameAccess, canCreateGame } from './game-access.mjs';
 import { createReturnStatus, canReturnToTable, returnToTableMarkup } from './return-status.mjs';
 import { lobbyHelpMarkup } from './game-help.mjs';
@@ -645,6 +646,7 @@ export function mountShell(ctx) {
             C.doc.body.appendChild(host);
           }
         }
+        watchViewport(host);
         if (online.mountExtra(host)) return '';
         const tableCtx = {
           doc: C.doc,
@@ -654,6 +656,7 @@ export function mountShell(ctx) {
           returning: tableReturning,
           openSettings: () => openSettings(),
           beforeFit: syncCompactTable,
+          coordinated: Boolean(C.doc.defaultView?.requestAnimationFrame),
           onDeclineRematch: () => leaveRoom({ skipLeave: true, skipConfirm: true }),
         };
         syncCompactTable();
@@ -1102,6 +1105,7 @@ export function mountShell(ctx) {
    * @returns {void}
    */
   function unmountTable() {
+    if (S.tableRef) watchViewport(null);
     online.setExtraHeader(false);
     if (!S.tableRef) return;
     try {
@@ -1196,7 +1200,9 @@ export function mountShell(ctx) {
   // Reuse the table's P4fit writer; no second resize/orientation path.
   const compactChanged = () => {
     syncCompactTable();
-    if (S.screen === 'playing') S.tableRef?.refit?.();
+    if (S.screen === 'playing') {
+      if (!C.doc.defaultView?.requestAnimationFrame) S.tableRef?.refit?.();
+    }
     else render();
   };
   if (compactQuery?.addEventListener) compactQuery.addEventListener('change', compactChanged);
@@ -1509,9 +1515,14 @@ export function mountShell(ctx) {
       case 'copy-link': {
         const input = C.doc.getElementById('fLink');
         if (input) {
-          input.select();
-          const clip = C.doc.defaultView && C.doc.defaultView.navigator && C.doc.defaultView.navigator.clipboard;
-          if (clip) clip.writeText(input.value).catch(() => {});
+          const select = () => {
+            if (C.doc.getElementById('fLink') === input) input.select();
+          };
+          try {
+            const clip = C.doc.defaultView?.navigator?.clipboard;
+            if (clip?.writeText) void clip.writeText(input.value).catch(select);
+            else select();
+          } catch { select(); }
         }
         break;
       }
@@ -1962,20 +1973,28 @@ export function mountShell(ctx) {
 
   // Measure the rendered bar, including safe area and live text scaling.
   const header = C.doc.querySelector?.('header.appbar');
-  let appbarHeight = -1;
   function measureAppbar() {
     const rect = header?.getBoundingClientRect?.();
     const bottom = rect?.bottom ?? 0;
     C.doc.documentElement.style.setProperty('--appbar-bottom', `${Math.max(0, bottom)}px`);
-    if (rect && rect.height !== appbarHeight) {
-      appbarHeight = rect.height;
-      C.doc.defaultView?.requestAnimationFrame?.(() => online.fitExtra());
-    }
   }
-  // Safe-area or padding changes affect the border box without changing the
-  // content box; they still consume table height and must trigger a refit.
-  if (header && typeof ResizeObserver !== 'undefined') new ResizeObserver(measureAppbar).observe(header, { box: 'border-box' });
-  C.doc.defaultView?.addEventListener?.('resize', measureAppbar);
+  let stopViewport;
+  function watchViewport(host) {
+    stopViewport?.();
+    stopViewport = observePlayViewport(C.doc, host, view => {
+      measureAppbar();
+      const style = C.doc.documentElement.style;
+      for (const [side, value] of Object.entries({ top: view.top, left: view.left,
+        bottom: view.layoutHeight - view.bottom, right: view.layoutWidth - view.right })) {
+        style.setProperty(`--visible-${side}`, `${value}px`);
+      }
+      if (S.screen !== 'playing' || !host || !view.usableWidth || !view.usableHeight) return;
+      syncCompactTable();
+      if (S.tableRef?.refit) S.tableRef.refit(view);
+      else online.fitExtra?.();
+    });
+  }
+  watchViewport(null);
   // A long room can scroll the non-sticky header partly or fully offscreen.
   C.doc.defaultView?.addEventListener?.('scroll', measureAppbar, { passive: true });
   C.doc.defaultView?.addEventListener?.('online', () => {
@@ -2190,7 +2209,13 @@ export function mountShell(ctx) {
     screens,
     personaStore,
     nickForWire,
-    unmount: () => { disposed = true; homeEpoch++; clearHomeRetry(); cancelTVCreate(); },
+    unmount: () => {
+      disposed = true; homeEpoch++; clearHomeRetry(); cancelTVCreate();
+      stopViewport?.();
+      C.doc.defaultView?.removeEventListener?.('scroll', measureAppbar);
+      if (compactQuery?.removeEventListener) compactQuery.removeEventListener('change', compactChanged);
+      else compactQuery?.removeListener?.(compactChanged);
+    },
   };
 }
 

@@ -1,17 +1,20 @@
-/**
- * #307: pure placement of the Bridge bidding dock in the action band.
- *
- * The band runs from the screen top (y = 0) to the rendered top of the player's hand. When the whole
- * panel fits it is centred on the viewport's x axis and on the band's midpoint. When it does not fit
- * it slides to the nearest free spot, and when even that is too small it is bounded to the free band
- * and scrolls natively (the head with Close stays sticky): nothing is squeezed, hidden or pushed under
- * the hand. No engine rules live here.
- */
+/** Live controls use the field's clear lane. dockPlacement retains the #307
+ * top-of-screen API for callers with only a hand and strip measurement. */
 
 /** Clear gap kept between the dock, the hand and the status row (CSS px). */
 export const DOCK_GAP = 8;
-/** Never bound the dock below this height: head + a first row of controls. */
-export const MIN_DOCK = 96;
+/** The opener uses only the seat-free action rectangle, in viewport coordinates. */
+export function bidOpenerPlacement(space, box) {
+  return { left: space.x + (space.w-box.width)/2, top: space.y + (space.h-box.height)/2, maxHeight: null };
+}
+
+/** Keep the hand exposed. Only a genuinely oversized panel may scroll. */
+export function bidPanelPlacement(space, box) {
+  const available = Math.max(0, space.h);
+  const height = Math.min(available, box.height);
+  return { ...bidOpenerPlacement(space, {width:box.width,height}),
+    maxHeight: height < box.height ? available : null };
+}
 /** Below this viewport width / height the dock starts closed behind a "Bid" button. */
 export const COMPACT_W = 420;
 export const COMPACT_H = 560;
@@ -47,6 +50,6 @@ export function dockPlacement(a) {
     const top = Math.min(Math.max(ideal, upper), lower - a.boxH);
     return { left, top: top - originY, maxHeight: null, fits: true, centered: false };
   }
-  const maxHeight = Math.max(MIN_DOCK, lower - upper);
+  const maxHeight = Math.max(0, lower - upper);
   return { left, top: upper - originY, maxHeight, fits: false, centered: false };
 }

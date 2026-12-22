@@ -6,8 +6,9 @@
 
 import { positionDeclarationDock } from './declaration-dock.mjs';
 import { positionActionPanel } from './action-panel.mjs';
-import { compactActionRailBox } from './compact-action-rail.mjs';
+import { compactActionRailBox, fittedActionRail } from './compact-action-rail.mjs';
 import { syncKingStage } from './stage-floor.mjs';
+import { bidGridModel } from './king-auction-grid.mjs';
 
 const initializedBidScrollers = new WeakSet();
 
@@ -152,9 +153,23 @@ export function positionAuctionDock(host, panel) {
   const felt = host.querySelector('.felt');
   if (!felt) return null;
   panel.classList.add('action-emphasis');
+  const profile = host.ownerDocument?.body?.dataset?.kingFit;
   // Fixed bid cells never enter the declaration fitter or owner verb rail.
   if (panel.classList?.contains?.('bid-grid-dock')) {
     syncKingStage(host.ownerDocument, true);
+    if (profile) {
+      panel.removeAttribute('data-context-overflow');
+      const wide = profile === 'landscape' || felt.clientHeight < 480;
+      panel.toggleAttribute('data-wide-bids', wide);
+      const grid = bidGridModel({}, wide);
+      const { columns, rows, width, height } = grid.geometry;
+      panel.style.setProperty('--pass-width', `${grid.pass.rect.width}px`);
+      panel.style.setProperty('--grid-cols', String(columns));
+      panel.style.setProperty('--grid-rows', String(rows));
+      panel.style.setProperty('--grid-width', `${width}px`);
+      panel.style.setProperty('--grid-height', `${height}px`);
+    }
+    else panel.removeAttribute('data-wide-bids');
     const grid = panel.querySelector('.bid-grid');
     const cross = felt.querySelector('.trick');
     if (!grid || !cross) return null;
@@ -252,10 +267,19 @@ export function positionAuctionDock(host, panel) {
     const feltBox = stageRect(host, felt);
     const actions = panel.querySelector('.action-buttons');
     // Measure wrapped labels once per width to avoid oscillating at refit.
-    const box = compactActionRailBox(feltBox, obstacles, width => {
+    const box = profile ? fittedActionRail(feltBox, profile === 'landscape') : compactActionRailBox(feltBox, obstacles, width => {
       panel.style.setProperty('width', `${width}px`, 'important');
       return (actions?.getBoundingClientRect().height || 0) + 10;
     });
+    panel.removeAttribute('data-paired-actions');
+    if (profile && actions) {
+      panel.style.setProperty('width', `${box.width}px`, 'important');
+      panel.toggleAttribute('data-paired-actions', profile === 'landscape' || actions.getBoundingClientRect().height + 10 > box.height);
+      const height = actions.getBoundingClientRect().height + 10;
+      // The lane is the available space, not a request for an empty full-height panel.
+      box.top += Math.max(0, (box.height - height) / 2);
+      box.height = height;
+    }
     panel.toggleAttribute('data-action-overflow', box.left > feltBox.right);
     syncKingStage(host.ownerDocument, true);
     for (const key of ['left', 'top', 'width', 'height'])

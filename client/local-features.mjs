@@ -54,7 +54,7 @@ export function createShellOnlineController() {
     hasPublicExtra: () => false,
     hasExtraView: () => false,
     extraGame: () => undefined,
-    fitExtra: () => {},
+    fitExtra: () => {}, // Live tables use the shared shell coordinator.
     setArchiveOwner: () => {},
     prepareAuth: () => {},
     renderAuth: () => {},

@@ -1,14 +1,70 @@
 // Bridge table geometry (Gitea #275): the KING-class seat pattern for the Bridge felt.
 //
-// Scope note (#263/#264): Bridge-only. `client/king_geometry.mjs` does not exist in this
-// base, so the numbers live here and in the `.bridge-stage` / `.bridge-scroll` CSS
-// selectors; when the shared floor machinery lands this becomes a thin adapter.
-// Doctrine (Paulo 2026-12-01): below the floor the stage keeps its designed size and the
-// table scrolls by touch; nothing is ever squeezed. The hand sits OUTSIDE the scroller so a
-// 13-card hand is always on screen; felt, auction history and dummy scroll above it.
-//
-// Every rect is a pure function of the felt width. The same anchor specs emit the inline
-// CSS (`calc(50% + Npx)`), so markup and tests cannot drift apart.
+// Live play uses the measured space between the two hands. The original
+// #275 anchors below provide the pre-measurement, DOM-less reference.
+
+/** Place the four viewer-relative seats and reserve a separate action rectangle.
+ * Coordinates are local to the inside of the felt. Never infer a player's
+ * compass direction or action authority from these display positions. */
+export function bridgeStageLayout(w, h, auction = false) {
+  const rect = (x,y,w,h) => ({x,y,w,h});
+  const compact = w < 560 || h < 300;
+  const short = w >= 560 && h < 300;
+  const chipH = compact ? 44 : 54;
+  const badge = compact ? 24 : STACK_W;
+  const stackH = compact ? 20 : MINI_H;
+  const chips = {}, stacks = {};
+  const place = (slot, x, y, width, count = 'after') => {
+    chips[slot] = rect(x,y,width,chipH);
+    if (slot === 'bottom') return;
+    const sx = count === 'before' ? x - badge - 3 : count === 'above' ? x + (width-badge)/2 : x+width+3;
+    stacks[slot] = rect(sx, count === 'above' ? y-stackH-3 : y+(chipH-stackH)/2, badge, stackH);
+  };
+  const wing = auction && (short || w < 730);
+  let action = rect(4,4,w-8,h-8);
+  if (wing) {
+    // Two wings in landscape; two rows in portrait. Each call has its own
+    // line next to its seat, outside the bid grid, even with four passes.
+    const lane = short ? Math.floor((w-426)/2) : w/2;
+    const cw = Math.min(140, Math.floor(lane - badge - 14));
+    const x = Math.max(4, (lane-cw-badge-3)/2);
+    place('top', x, 4, cw);
+    place('bottom', w-x-cw, 4, cw);
+    place('left', x, h-chipH-4, cw);
+    place('right', w-x-cw, h-chipH-4, cw, 'before');
+    action = short ? rect(lane,0,w-2*lane,h) : rect(4,78,w-8,h-156);
+  } else if (short) {
+    const cw = Math.min(140, Math.floor((w-172)/4) - badge - 8);
+    const group = cw+badge+3;
+    place('left', 5, (h-chipH)/2, cw);
+    place('right', w-5-cw, (h-chipH)/2, cw, 'before');
+    place('top', w/2-78-group, 4, cw);
+    place('bottom', w/2+78, h-chipH-4, cw);
+  } else {
+    const cw = Math.min(140, Math.floor((w-160)/2)-8);
+    const y = (h-chipH)/2;
+    place('top', (w-140)/2, 5, 140);
+    place('bottom', (w-140)/2, h-chipH-5, 140);
+    place('left', 5, y, cw, 'above');
+    place('right', w-5-cw, y, cw, 'above');
+    if (auction) action = rect(150,96,w-300,h-192);
+  }
+  const cardW = compact ? Math.max(30, Math.min(44, Math.floor((h-(short ? 14 : 116))/2.8))) : 56;
+  const cardH = Math.round(cardW * 1.4);
+  const gap = compact ? 6 : 12;
+  const stagger = 2*cardH+gap > h-(short ? 8 : 104);
+  const crossW = (stagger ? 4 : 3)*(cardW+gap)-gap;
+  const crossH = stagger ? Math.min(cardH+26,h-(short ? 8 : 104)) : 2*cardH+gap;
+  const x = (w-crossW)/2, y = (h-crossH)/2;
+  const cross = rect(x,y,crossW,crossH);
+  const slots = {
+    top: rect(x+cardW+gap,y,cardW,cardH),
+    bottom: rect(x+(stagger ? 2 : 1)*(cardW+gap),y+crossH-cardH,cardW,cardH),
+    left: rect(x,(h-cardH)/2,cardW,cardH),
+    right: rect(x+crossW-cardW,(h-cardH)/2,cardW,cardH),
+  };
+  return {chips, stacks, cross, slots, action, compact, wing, short};
+}
 
 /** Felt width floor: narrower than this the felt scrolls horizontally instead of deforming. */
 export const FLOOR_W = 304;
@@ -18,6 +74,13 @@ export const CARD_H = 62;
 export const GAP = 16;
 const NEAR = 8;
 const PAD = 8;
+/** Both fans reserve thirteen cards even during a late reconnect. */
+export function bridgeFan(width, compact) {
+  const cardW = width < 340 ? 40 : compact ? 44 : 64;
+  const cardH = Math.round(cardW * 1.4);
+  const step = Math.floor(Math.min(cardW * .8, (width - cardW - 6) / 12) * 64) / 64;
+  return { cardW, cardH, step };
+}
 const SIDE = 4;
 export const CHIP_W = 140;
 export const CHIP_H = 54;
@@ -174,9 +237,8 @@ export function bridgeGeometry(feltW, extra = 0) {
 }
 
 /**
- * Vertical bands of the scrolling content (felt, history, dummy) for one render, in the
- * scroller's own coordinates. The history sits strictly below the felt: it can never
- * intersect a played card, a seat chip or a stack.
+ * Reference ordering of the information strip, public hand and playing field.
+ * Live band heights come from the rendered allocation, never from this estimate.
  * @param {number} feltW
  * @param {{history?: boolean, dummyH?: number, gap?: number}} [opts]
  * @returns {{felt: Rect, history: Rect|null, dummy: Rect|null, height: number}}
@@ -184,19 +246,11 @@ export function bridgeGeometry(feltW, extra = 0) {
 export function bridgeBands(feltW, opts = {}) {
   const gap = opts.gap ?? 8;
   const W = Math.max(FLOOR_W, Math.round(feltW));
-  const felt = { x: 0, y: 0, w: W, h: STAGE_H + 2 };
-  let y = felt.h;
-  let history = null;
-  if (opts.history) {
-    history = { x: 0, y: y + gap, w: W, h: HISTORY_H };
-    y = history.y + history.h;
-  }
-  let dummy = null;
-  if (opts.dummyH) {
-    dummy = { x: 0, y: y + gap, w: W, h: opts.dummyH };
-    y = dummy.y + dummy.h;
-  }
-  return { felt, history, dummy, height: y };
+  const history = opts.history ? { x: 0, y: 0, w: W, h: HISTORY_H } : null;
+  const start = history ? history.h + gap : 0;
+  const dummy = opts.dummyH ? { x: 0, y: start, w: W, h: opts.dummyH } : null;
+  const felt = { x: 0, y: dummy ? start + dummy.h + gap : start, w: W, h: STAGE_H + FELT_BORDER };
+  return { felt, history, dummy, height: felt.y + felt.h };
 }
 
 /**

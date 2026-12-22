@@ -14,3 +14,10 @@ export function phoneFan(width) {
   const step = Math.max(cardWidth * .6, fittedStep);
   return { cardWidth, cardHeight: 62, step, zone: Math.max(width - 8, cardWidth + 12 * step) };
 }
+
+/** The same full-hand pitch is used in CSS and on a partial mid-deal mount. */
+export function compactFan(width, count = 13) {
+  const spec = phoneFan(width);
+  return { ...spec, overlap: spec.cardWidth - spec.step,
+    width: count ? spec.cardWidth + (count - 1) * spec.step : 0 };
+}

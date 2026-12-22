@@ -1,5 +1,15 @@
 /** Compact declaration furniture. The auction's two-column tray is unchanged. */
 
+/** The smallest fitted phones need the entire clear lane rather than a
+ * symmetric window about the midpoint of the screen top and first card. */
+export function fittedDeclarationBand(host, profile, cardTop) {
+  const felt = host.querySelector('.felt').getBoundingClientRect();
+  const land = profile === 'landscape';
+  const top = land ? felt.top + (felt.height < 270 ? 0 : 54) : felt.height < 560 ? felt.top + 114 : 0;
+  const bottom = land ? cardTop : Math.min(cardTop, host.querySelector('.band-bottom').getBoundingClientRect().top);
+  return { left: felt.left, width: felt.width, top, bottom: top ? bottom : cardTop };
+}
+
 /**
  * Widest useful centred shelf, bounded by the visible felt and every seat/card.
  * Prefer a readable width over a tall narrow strip; excess content can scroll.

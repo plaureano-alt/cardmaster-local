@@ -7,6 +7,7 @@
 // second component. Placement math lives in `trumpLayout` (sueca-geometry).
 
 import { cardFace, suitGlyph } from './table.mjs';
+import { TURNED_TRUMP } from './sueca-geometry.mjs';
 
 const SUITS = 'CDHS';
 
@@ -49,7 +50,7 @@ export function trumpView(model) {
  * @returns {{w: number, h: number}}
  */
 export function trumpSize(kind) {
-  return kind === 'card' ? { w: 76, h: 104 } : { w: 76, h: 52 };
+  return kind === 'card' ? TURNED_TRUMP : { w: TURNED_TRUMP.w, h: 52 };
 }
 
 /**

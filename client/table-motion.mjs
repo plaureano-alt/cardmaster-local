@@ -1,5 +1,47 @@
 /** Keyed table reconciliation and geometry-based, presentation-only motion. */
 
+/** FLIP after the final geometry pass, keyed by public seat rather than DOM
+ * order. Animate the independent translate property so existing transforms
+ * (centering, winner pulse) and game/flight coordinates remain intact. */
+export function seatMotion(doc, host, selector) {
+  let positions = new Map(), viewport;
+  const win = doc?.defaultView;
+  return () => {
+    if (!win?.getComputedStyle || !doc.body?.classList?.contains('playing')) return;
+    const size = `${win.innerWidth}:${win.innerHeight}`;
+    const reduce = size !== viewport || doc.body.classList.contains('motion-on')
+      || win.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
+    const next = new Map();
+    for (const node of host.querySelectorAll(selector)) {
+      if (!node.animate || !node.getBoundingClientRect) continue;
+      // A different viewer maps a different identity into this slot. Don't
+      // fly the old perspective's chips across the new viewer's controls.
+      const slot = node.className?.match?.(/(?:band|slot)-(left|right|top|bottom)/)?.[1];
+      const key = `${slot}:${node.getAttribute('data-seat')}`;
+      const previous = positions.get(key);
+      const active = previous?.node === node && previous.effect?.playState === 'running';
+      const [tx,ty=0] = active ? win.getComputedStyle(node).translate.split(' ').map(n=>parseFloat(n)||0) : [0,0];
+      const end = node.getBoundingClientRect();
+      if (!end.width || !end.height) continue;
+      const record = {x:end.x-tx, y:end.y-ty, node};
+      if (reduce) previous?.effect?.cancel();
+      if (!reduce && previous) {
+        if (Math.abs(previous.x-record.x) <= .5 && Math.abs(previous.y-record.y) <= .5) {
+          if (active) record.effect = previous.effect;
+        } else {
+          const dx = previous.x+tx-record.x, dy = previous.y+ty-record.y;
+          previous.effect?.cancel();
+          record.effect = node.animate([{translate:`${dx}px ${dy}px`},{translate:'0px 0px'}],
+            {id:'seat-move', duration:200, easing:motionTokens(node).easing});
+        }
+      }
+      next.set(key, record);
+    }
+    positions = next;
+    viewport = size;
+  };
+}
+
 /** Resolve shared CSS motion tokens for WAAPI; keep DOM-less fallbacks stable. */
 export function motionTokens(element, duration = 832) {
   const css = element?.ownerDocument?.defaultView?.getComputedStyle?.(element);

@@ -1,5 +1,20 @@
 /** Pure placement for KING's compact, unpaged right-hand action column. */
 
+/** The fitted layout reserves a side lane, rather than growing the page. */
+export function fittedActionRail(felt, landscape) {
+  if (landscape) {
+    // Share the inactive trick lane rather than evicting East or its speech.
+    const width = Math.min(280, felt.width - 344);
+    const top = felt.height < 270 ? 6 : 58;
+    return { left: felt.left + (felt.width-width)/2, top: felt.top + top, width,
+      height: felt.height - top - 78 };
+  }
+  const width = Math.floor(felt.width / 2) - 8;
+  const top = 134;
+  return { left: felt.right - width - 4, top: felt.top + top, width,
+    height: felt.height - top - 134 };
+}
+
 /**
  * Choose a right-anchored clear rectangle, preserving all authored play zones.
  * The caller includes the centre cross, seats, infoboxes and transformed hand.

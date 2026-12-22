@@ -1,4 +1,5 @@
 /** #302: intrinsic-content fit and stage-anchored action-panel placement. */
+import { fittedDeclarationBand } from './declaration-dock.mjs';
 
 /** Prefer all represented choices, then all active choices, then a pager.
  * Measurements are natural OUTER border heights at permitted widths/layouts.
@@ -48,13 +49,17 @@ export function positionActionPanel(host, panel) {
   if (!doc?.defaultView || !panel.getBoundingClientRect) return null;
   const focused = panel.contains(doc.activeElement) ? doc.activeElement : null;
   const stage = doc.getElementById('king-stage');
-  const origin = stage?.getBoundingClientRect() || {left: 0, top: 0, width: doc.defaultView.innerWidth};
+  const profile = doc.body?.dataset?.kingFit;
   const cards = [...host.querySelectorAll('.hand .cardbtn, .hand .card')]
     .filter(e => e.getClientRects().length && doc.defaultView.getComputedStyle(e).visibility !== 'hidden');
   const hand = host.querySelector('.hand');
   if (!cards.length && !hand) return null;
-  const cardTop = cards.length ? Math.min(...cards.map(e => e.getBoundingClientRect().top))
+  const firstCard = cards.length ? Math.min(...cards.map(e => e.getBoundingClientRect().top))
     : hand.getBoundingClientRect().top;
+  const fitted = profile && panel.classList.contains('declaration-dock')
+    ? fittedDeclarationBand(host, profile, firstCard) : null;
+  const origin = fitted || stage?.getBoundingClientRect() || {left: 0, top: 0, width: doc.defaultView.innerWidth};
+  const cardTop = fitted?.bottom ?? firstCard;
   const band = {x: origin.left + origin.width / 2, y: (origin.top + cardTop) / 2,
     width: origin.width, top: origin.top, cardTop};
   const obstacles = [...doc.querySelectorAll('.seatg, .king-seat, .king-auction-speech, .stack, .ifbox:not(.off), header.appbar')]
@@ -172,8 +177,8 @@ export function positionActionPanel(host, panel) {
   if (!position || size.height > layout.available + .01)
     panel.dataset.fitError ||= 'Panel does not fit the centred clear band';
   if (position) {
-    panel.style.setProperty('--action-left', `${position.left}px`);
-    panel.style.setProperty('--action-top', `${position.top}px`);
+    panel.style.setProperty('--action-left', `${position.left + (fitted?.left || 0)}px`);
+    panel.style.setProperty('--action-top', `${position.top + (fitted?.top || 0)}px`);
   }
   if (focused && !focused.disabled && !focused.closest('[hidden]') && focused.getClientRects().length)
     focused.focus({preventScroll: true});

@@ -21,6 +21,16 @@ export function kingStageViewport(width, height) {
     ...floor, below: width < floor.width || height < floor.height };
 }
 
+/** The short phone is its own renderer, not an undersized desktop. The old
+ * floor remains the fallback for tiny windows and the wide portrait gap. */
+export function kingPlayViewport(width, height) {
+  const portrait = width >= 375 && width < 440 && height >= 592;
+  const landscape = width >= 640 && width <= 1024 && height >= 320 && height <= 500;
+  if (!portrait && !landscape) return kingStageViewport(width, height);
+  return { viewportW: width, viewportH: height, width, height, below: false,
+    profile: portrait ? 'portrait' : 'landscape' };
+}
+
 /** innerWidth can include mobile overflow; clientWidth is the CSS screen.
  * @param {Document} doc
  * @returns {{width:number,height:number}}
@@ -93,18 +103,23 @@ function stageMedia(doc, stage, short = false) {
  * enlarging the layout viewport/auto-scaling the entire page to fit overflow.
  * @param {Document} doc
  * @param {boolean} active KING playing screen only
- * @returns {ReturnType<typeof kingStageViewport>|null}
+ * @returns {ReturnType<typeof kingPlayViewport>|null}
  */
 export function syncKingStage(doc, active) {
   const body = doc?.body, device = kingDeviceViewport(doc);
   if (!body?.style?.setProperty || !device.width || !device.height) return null;
   if (active && !initialOverflow.has(doc)) initialOverflow.set(doc, body.style.overflow);
-  const stage = active ? kingStageViewport(device.width, device.height) : null;
+  const stage = active ? kingPlayViewport(device.width, device.height) : null;
+  if (stage?.profile) body.setAttribute('data-king-fit', stage.profile);
+  else if (body.hasAttribute?.('data-king-fit')) {
+    body.removeAttribute('data-king-fit');
+    for (const edge of ['top', 'bottom', 'left', 'right']) body.style.removeProperty(`--king-visible-${edge}`);
+  }
   const below = Boolean(stage?.below);
   // Keep one coordinate space across compact legal snapshots, even when the
   // complete action column needs to extend the native right edge.
   const compactActions = Boolean(active && doc.querySelector?.('.compact-actions, .bid-grid-dock[data-context-overflow]'));
-  const scrolling = below || compactActions;
+  const scrolling = below || (compactActions && !stage?.profile);
   let grid = doc.getElementById?.('king-stage');
   body.classList?.toggle('king-stage-scroll', scrolling);
   if (scrolling) {
@@ -141,7 +156,8 @@ export function syncKingStage(doc, active) {
       initialOverflow.delete(doc);
     }
   }
-  stageMedia(doc, below ? stage : null, device.width > device.height && device.height <= 500);
+  if (below || mediaStates.get(doc)?.key)
+    stageMedia(doc, below ? stage : null, device.width > device.height && device.height <= 500);
   // A rotation entirely below 520px need not fire the shell media listener.
   if (active) doc.getElementById?.('table')?.classList.toggle('compact-table',
     device.width <= 520 || (device.width > device.height && device.height <= 500));

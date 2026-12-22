@@ -39,17 +39,21 @@ private struct ContentView: View {
     @State private var retryGeneration = 0
     @StateObject private var recovery = WebViewRecovery()
     @StateObject private var navState = WebViewNavigationState()
+    #if os(iOS)
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    #endif
 
     var body: some View {
         VStack(spacing: 0) {
             #if os(iOS)
+            let compact = verticalSizeClass == .compact
             HStack {
                 if navState.isViewingOnline {
                     Button(action: navState.requestBackToLocal) {
                         Label("Back to Local", systemImage: "chevron.left")
-                            .font(.subheadline.weight(.semibold))
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
+                            .font((compact ? Font.caption : Font.subheadline).weight(.semibold))
+                            .padding(.horizontal, compact ? 10 : 14)
+                            .padding(.vertical, compact ? 4 : 8)
                             .background(.thinMaterial, in: Capsule())
                     }
                     .padding(.leading, 12)
@@ -63,7 +67,9 @@ private struct ContentView: View {
                     .disabled(engine.busy)
                 } label: {
                     Image(systemName: "network")
-                        .padding(12)
+                        .font(compact ? .footnote : .body)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, compact ? 4 : 12)
                         .accessibilityLabel("Network")
                 }
             }

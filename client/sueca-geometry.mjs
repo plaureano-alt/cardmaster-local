@@ -23,12 +23,10 @@ const NEAR = 8;
  */
 export const FLOOR_W = 356;
 const HAND_CARDS = 10;
-/** Short landscape phones (#274): the strip/chrome move to a side column and the felt takes the rest. */
-export const LAND_VIEW_MIN = 667;
-/** Width of that side column in CSS px (the `.sueca-table` grid track in styles.css). */
-export const LAND_SIDE_COL = 184;
-/** Felt width the landscape layout needs: fan + self chip side by side plus margins. */
-export const LAND_MIN_W = 456;
+/** Below this width retain the stacked layout. Allow for outer padding and borders. */
+export const LAND_VIEW_MIN = 640;
+export const LAND_MIN_W = 604;
+export const TURNED_TRUMP = Object.freeze({ w: 76, h: 104 });
 
 /** Card-art tiers, largest first. `small` is the phone tier (44x62, pinned by CL2). */
 export const TIERS = Object.freeze([
@@ -48,10 +46,7 @@ export function isCompactViewport(width, height) {
 }
 
 /**
- * Whether the landscape (side column) layout applies: short and wide, and wide
- * enough for the side column plus a felt that holds the fan and the self chip.
- * Mirrors the `@media (max-height: 500px) and (orientation: landscape) and (min-width: 667px)`
- * rule in styles.css.
+ * Short, wide enough to flank a centred hand with the self chip and trump.
  * @param {number} viewW
  * @param {number} viewH
  * @returns {boolean}
@@ -69,9 +64,6 @@ export function landscapeLayout(viewW, viewH) {
  * @returns {{w: number, h: number}}
  */
 export function estimateFelt(viewW, viewH) {
-  if (landscapeLayout(viewW, viewH)) {
-    return { w: viewW - 3 * PAD - 2 - LAND_SIDE_COL, h: viewH - 100 };
-  }
   return { w: Math.max(FLOOR_W, viewW - 2 * PAD - 2), h: viewH - 100 };
 }
 
@@ -97,15 +89,13 @@ export function tierMinHeight(t) {
 }
 
 /**
- * Vertical floor of the landscape layout (#321): the self chip sits above the
- * centred fan on the stage axis (as on portrait) and only the top stack moves
- * beside the top chip instead of above it, so short screens keep every >=16px
- * gap of the cross.
+ * Landscape lanes: side chip and count above the 104px turned trump;
+ * the centre column carries the top chip, trick and full hand.
  * @param {typeof TIERS[number]} t
  * @returns {number}
  */
 export function landMinHeight(t) {
-  return PAD + t.chipH + GAP + (2 * t.cardH + GAP) + GAP + t.chipH + NEAR + t.cardH + PAD;
+  return PAD + FURNITURE_BOX.icon + NEAR + t.chipH + NEAR / 2 + t.miniH + NEAR + TURNED_TRUMP.h + PAD;
 }
 
 /**
@@ -129,29 +119,32 @@ export function suecaGeometry(felt, opts = {}) {
   const fanSpec = t.name === 'small'
     ? suecaFan(W, cards)
     : { cardWidth: t.cardW, cardHeight: t.cardH, step: t.step };
-  const crossW = 3 * t.cardW + 2 * CROSS_GAP;
-  const crossH = 2 * t.cardH + GAP;
+  // When two faces won't stack, offset North and South into adjacent columns.
+  // Keep the same face size and the four directional extremes.
+  const playH = H - 2 * PAD - t.chipH - t.cardH - 2 * GAP;
+  const stagger = land && playH < 2 * t.cardH + GAP;
+  const crossW = (stagger ? 4 : 3) * t.cardW + (stagger ? 3 : 2) * CROSS_GAP;
+  const crossH = stagger ? playH : 2 * t.cardH + GAP;
   const stackW = t.miniW + (HAND_CARDS - 1) * t.miniStep + 4 + 22;
   const topBlock = land ? t.chipH : t.miniH + NEAR / 2 + t.chipH;
 
   const fanW = cards ? t.cardW + (cards - 1) * fanSpec.step : 0;
-  // #321: the self chip sits on the stage axis above the centred fan in every
-  // orientation (no landscape side-by-side pair, which pushed it off the axis).
+  // Reserve a full hand even when joining mid-deal.
   const fan = rect((W - fanW) / 2, H - PAD - t.cardH, fanW, t.cardH);
   const reserveSpec = t.name === 'small' ? suecaFan(W, tierCards) : fanSpec;
   const reserveW = t.cardW + (tierCards - 1) * reserveSpec.step;
   const fanEnvelope = rect((W - reserveW) / 2, fan.y, reserveW, t.cardH);
-  const selfY = fan.y - NEAR - t.chipH;
-  const lower = selfY;
+  const selfY = land ? fan.y + (fan.h - t.chipH) / 2 : fan.y - NEAR - t.chipH;
+  const lower = land ? fan.y : selfY;
   const crossTop = PAD + topBlock + (lower - PAD - topBlock - crossH) / 2;
   const crossLeft = (W - crossW) / 2;
   const cross = rect(crossLeft, crossTop, crossW, crossH);
   const colPitch = t.cardW + CROSS_GAP;
   const slots = {
     top: rect(colPitch, 0, t.cardW, t.cardH),
-    bottom: rect(colPitch, crossH - t.cardH, t.cardW, t.cardH),
+    bottom: rect(stagger ? 2 * colPitch : colPitch, crossH - t.cardH, t.cardW, t.cardH),
     left: rect(0, (crossH - t.cardH) / 2, t.cardW, t.cardH),
-    right: rect(2 * colPitch, (crossH - t.cardH) / 2, t.cardW, t.cardH),
+    right: rect(crossW - t.cardW, (crossH - t.cardH) / 2, t.cardW, t.cardH),
   };
   const abs = (r) => rect(cross.x + r.x, cross.y + r.y, r.w, r.h);
   const slotsAbs = { top: abs(slots.top), bottom: abs(slots.bottom), left: abs(slots.left), right: abs(slots.right) };
@@ -160,15 +153,17 @@ export function suecaGeometry(felt, opts = {}) {
   // side chip sits directly above the card it labels, clear of the top slot.
   const wide = W - 2 * PAD >= 2 * t.chipW + crossW + 2 * 24;
   // One size for all four chips (#321): the narrowest the side chips need.
-  const chipW = wide ? t.chipW : Math.max(72, Math.min(t.chipW, Math.floor(slotsAbs.top.x - GAP - SIDE)));
+  const chipW = land ? Math.min(t.chipW, Math.floor(fanEnvelope.x - PAD - NEAR))
+    : wide ? t.chipW : Math.max(72, Math.min(t.chipW, Math.floor(slotsAbs.top.x - GAP - SIDE)));
   const sideW = chipW;
   const sidePad = wide ? PAD : Math.max(SIDE, Math.min(PAD, Math.floor(slotsAbs.top.x - GAP - chipW)));
   const chipTopY = land ? PAD : PAD + t.miniH + NEAR / 2;
   const seats = {
     top: rect((W - chipW) / 2, chipTopY, chipW, t.chipH),
-    bottom: rect((W - chipW) / 2, selfY, chipW, t.chipH),
+    bottom: rect(land ? PAD : (W - chipW) / 2, selfY, chipW, t.chipH),
   };
-  const sideY = wide
+  const sideY = land ? Math.max(PAD + FURNITURE_BOX.icon + NEAR,
+    (H - TURNED_TRUMP.h - t.chipH - t.miniH - NEAR / 2 + FURNITURE_BOX.icon) / 2) : wide
     ? cross.y + (crossH - t.chipH) / 2
     : slotsAbs.left.y - NEAR - t.chipH;
   seats.left = rect(sidePad, sideY, sideW, t.chipH);

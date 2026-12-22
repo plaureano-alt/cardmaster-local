@@ -170,7 +170,8 @@ function markup(model, C) {
   const slots = [0, 1, 2, 3].map((seat) => {
     const slot = slotForSeat(seat, model.you, 4);
     const card = model.plays[seat];
-    return `<div class="sueca-trick-slot slot-${slot}" data-seat="${seat}">${card ? cardChip(card) : ''}</div>`;
+    const placement = geo.land ? ` style="${rectStyle(geo.slots[slot])};transform:none;right:auto;bottom:auto"` : '';
+    return `<div class="sueca-trick-slot slot-${slot}" data-seat="${seat}"${placement}>${card ? cardChip(card) : ''}</div>`;
   }).join('');
   const seats = [0, 1, 2, 3].map((seat) => {
     const slot = slotForSeat(seat, model.you, 4);
@@ -407,7 +408,7 @@ function measureFelt(host) {
 
 /**
  * @param {{doc: Document, host: Element, client: import('./core.mjs').ProtocolClient, T: Function}} ctx
- * @returns {{render: () => void, attach: () => () => void}}
+ * @returns {{render: () => void, refit: () => void, attach: () => () => void}}
  */
 export function mountSuecaTable(ctx) {
   const C = { ...ctx };
@@ -502,6 +503,14 @@ export function mountSuecaTable(ctx) {
     }
   }
 
+  function sameFelt(box) {
+    // Retain the released portrait rounding tolerance. Short landscape uses
+    // every measured pixel so even a one-pixel overshoot must be corrected.
+    const win = C.doc?.defaultView;
+    const tolerance = landscapeLayout(win?.innerWidth, win?.innerHeight) ? 0 : 1;
+    return C.feltBox && Math.abs(box.w - C.feltBox.w) <= tolerance && Math.abs(box.h - C.feltBox.h) <= tolerance;
+  }
+
   function render() {
     if (model.interstitialKey && (model.gameOver || model.rematchPrompt) && handNoticeReady) {
       // Projection can settle an in-flight collection when reduced motion is enabled.
@@ -516,7 +525,7 @@ export function mountSuecaTable(ctx) {
     // Real felt box (flex-sized by the page) replaces the first-paint estimate;
     // one corrective repaint at most per render, never a loop.
     const box = measureFelt(C.host);
-    if (box && (!C.feltBox || Math.abs(box.w - C.feltBox.w) > 1 || Math.abs(box.h - C.feltBox.h) > 1)) {
+    if (box && !sameFelt(box)) {
       C.feltBox = box;
       motion.patch(markup(motion.project(model), C));
       placeChooser(C.host);
@@ -612,6 +621,19 @@ export function mountSuecaTable(ctx) {
       if (act === 'rematch-no' && typeof C.onDeclineRematch === 'function') C.onDeclineRematch();
       else render();
     }
+  }
+
+  function refit() {
+    if (disposed) return;
+    const box = measureFelt(C.host);
+    if (box && sameFelt(box)) {
+      placeChooser(C.host);
+      return;
+    }
+    motion.cancelFlights();
+    stopReceipts();
+    C.feltBox = box;
+    render();
   }
 
   function attach() {
@@ -715,8 +737,7 @@ export function mountSuecaTable(ctx) {
     });
 
     // Geometry follows the real felt box: re-fit on viewport changes (one repaint, no loop).
-    const onResize = () => { motion.cancelFlights(); stopReceipts(); model.furnitureOpen = null; C.feltBox = null; render(); };
-    C.doc?.defaultView?.addEventListener?.('resize', onResize);
+    if (!C.coordinated) C.doc?.defaultView?.addEventListener?.('resize', refit);
     C.host.addEventListener('click', onClick);
     C.doc?.addEventListener?.('keydown', onKey);
     return () => {
@@ -725,7 +746,7 @@ export function mountSuecaTable(ctx) {
       messages.dispose();
       clock.dispose();
       stopReceipts();
-      C.doc?.defaultView?.removeEventListener?.('resize', onResize);
+      C.doc?.defaultView?.removeEventListener?.('resize', refit);
       motion.reset();
       C.host.removeEventListener('click', onClick);
       C.doc?.removeEventListener?.('keydown', onKey);
@@ -734,5 +755,5 @@ export function mountSuecaTable(ctx) {
   }
 
   render();
-  return { render, attach };
+  return { render, attach, refit };
 }

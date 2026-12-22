@@ -18,9 +18,10 @@ import { createReturnStatus } from './return-status.mjs';
 import { createTurnMessages } from './sueca-turn-message.mjs';
 import { DUMMY_PREFIX, CALL_PREFIX, bridgeActor, bridgeBottomStatusMarkup, controllerOf } from './bridge-turn-message.mjs';
 import { GAME_HELP_RULES, gameHelpRulesMarkup } from './game-help.mjs';
-import { dockCompact, dockPlacement } from './bridge-dock.mjs';
+import { dockCompact, bidOpenerPlacement, bidPanelPlacement } from './bridge-dock.mjs';
+import { measurePlayViewport } from './play-viewport.mjs';
 import { claimButtonMarkup, claimLegal, claimMarkup, claimNoticeMarkup, noticeKeyFor, pendingClaim } from './bridge-claim.mjs';
-import { ANCHORS, MINI_STEP, anchorStyle, bridgeStageEnvelope, cardsLeft, crossStyle } from './bridge-geometry.mjs';
+import { ANCHORS, MINI_STEP, anchorStyle, bridgeFan, bridgeStageLayout, cardsLeft, crossStyle } from './bridge-geometry.mjs';
 
 const DIRS = Object.freeze(['n', 'e', 's', 'w']);
 const SUIT_ORDER = Object.freeze(['S', 'H', 'D', 'C']); // Dummy rows.
@@ -275,25 +276,15 @@ function cardChip(token, { won = false } = {}) {
 }
 
 /**
- * Hand rows: one row on wide screens, two on narrow so every card keeps a
- * >= 40px hit target.
+ * One mirrored row at every width. Both hands are measured again from
+ * the safe field once mounted.
  * @param {string[]} hand
  * @param {number} width
  * @returns {{rows: string[][], cardW: number, cardH: number, step: number, bandH: number}}
  */
-export function handRows(hand, width) {
-  const n = hand.length;
-  const narrow = width < 560;
-  const cardW = narrow ? 44 : 56;
-  const cardH = narrow ? 62 : 78;
-  const avail = Math.max(cardW, width - 16);
-  const split = narrow && n > 7 ? Math.ceil(n / 2) : n;
-  const rows = split >= n ? [hand] : [hand.slice(0, split), hand.slice(split)];
-  const longest = Math.max(1, ...rows.map((r) => r.length));
-  const fit = longest > 1 ? (avail - cardW) / (longest - 1) : cardW;
-  const step = Math.max(40, Math.min(cardW, fit));
-  return { rows, cardW, cardH, step: Math.floor(step * 100) / 100,
-    bandH: narrow ? 2 * cardH + 4 : cardH };
+export function handRows(hand, width, compact = width < 560) {
+  const fan = bridgeFan(width - (width < 560 ? 10 : 18), compact);
+  return { rows: [hand], ...fan, bandH: fan.cardH };
 }
 
 /**
@@ -328,7 +319,7 @@ function markup(model, C) {
     const row = model.seats.find((s) => Number(s.i) === seat);
     return `<div class="bridge-seat slot-${slot}${turn}${connDimmed(row?.conn) ? ' dim' : ''}" data-seat="${seat}" data-pair="${pairOf(seat)}" data-act="seat-info" role="button" tabindex="0" data-identity-name="${esc(name)}" aria-label="${esc(spoken)}" style="${anchorStyle(ANCHORS.chip[slot])}">`
       + `<span class="bridge-seat-name" title="${esc(name)}">${esc(name)}</span>`
-      + `<span class="bridge-seat-meta"><span class="bridge-seat-dir">${esc(direction)}</span>${role}</span>`
+      + `<span class="bridge-seat-meta">${role}</span>`
       + `<span class="bridge-seat-line">${compactSeatIcon(row)}`
       + `<span class="bridge-seat-tricks" data-tricks="${tricks}"><b>${tricks}</b> ${esc(T('tbl.tricks'))}</span></span>`
       + seatGlyphs(row, model.nextSeat === seat)
@@ -371,12 +362,12 @@ function markup(model, C) {
   const dummyRow = dummyMarkup(model, C);
   const bidUi = bidMarkup(model, C, width, height);
 
-  const fan = handRows(sortHand(model.hand || []), width);
-  const rows = fan.rows.map((row) => `<div class="bridge-hand-row">${row.map((token) => {
+  const fan = handRows(sortHand(model.hand || []), width, width < 560 || height <= 500);
+  const rows = `<div class="bridge-hand-row">${fan.rows[0].map(token => {
     const legal = model.legal.has(token);
     return `<button class="bridge-cardbtn${legal ? ' legal' : ' illegal'}" type="button" data-act="play" data-card="${esc(token)}"${legal ? '' : ' disabled'}>`
       + `${cardFace(artToken(token), { legal, cls: 'bridge-face' })}</button>`;
-  }).join('')}</div>`).join('');
+  }).join('')}</div>`;
 
   const sheet = model.sheetOpen && model.scoresheetRows.length
     ? (bridgeExtrasActive(model) ? bridgeExtraSheetMarkup(model, C) : sheetMarkup(model, C)) : '';
@@ -385,12 +376,12 @@ function markup(model, C) {
   const interstitial = model.interstitialKey ? `<div class="bridge-interstitial">${esc(T(model.interstitialKey))}</div>` : '';
 
   // Reserve the full hand band even when only one row (or no cards) remains.
-  // Compact tables override this with their existing single-row track.
   const handH = fan.bandH;
-  return `<div class="bridge-table" style="--handh:${handH}px">${C.returnMarkup || ''}${strip}`
-    + `<div class="bridge-scroll"><div class="bridge-felt"><div class="bridge-ring">${cornersMarkup(model, C)}${ring}${stacks}`
+  return `<div class="bridge-table" style="--handh:${handH}px" data-phase="${esc(model.phase)}">${C.returnMarkup || ''}`
+    + `<div class="bridge-summary">${strip}${calls}</div>${dummyRow}`
+    + `<div class="bridge-scroll"><div class="bridge-felt"><div class="bridge-ring">${ring}${stacks}`
     + `<div class="${trickClass}" style="${crossStyle()}">${slots}</div></div>${interstitial}${rematch}</div>`
-    + `${calls}${dummyRow}</div>`
+    + `</div>`
     + `<div class="bridge-hand" style="--cardw:${fan.cardW}px; --cardh:${fan.cardH}px; --step:${fan.step}px; --hand-count:${model.hand.length}">${rows}</div>`
     + `${chromeMarkup(C, model)}${gameOver}${sheet}${claimNoticeMarkup(model, T)}${claimMarkup(model, { T, nameOf: (seat) => seatName(model.seats, model.names, seat, model.viewer, T, model.replay) })}${bidUi}${model.reviewOpen ? reviewMarkup(model, C) : ''}${model.lastOpen ? lastTrickMarkup(model, C) : ''}${model.helpOpen ? helpMarkup(C) : ''}</div>`;
 }
@@ -425,8 +416,8 @@ export function lastTrickWinner(model) {
 }
 
 /**
- * Matched top-left Last Trick + top-right Score surfaces (#311). Two identical `.bridge-corner` buttons
- * (same outer box, content centred on both axes) inside the ring, whose pointer-events are restored in CSS.
+ * Matched Last Trick + Score surfaces (#311). Two identical `.bridge-corner` buttons
+ * (same outer box, content centred on both axes) flanking the footer message.
  * Neutral/disabled until there is a completed trick / a scored board; never an invented value.
  * The Last Trick control opens the #236 review popover (public wire trick only).
  * @param {Record<string, unknown>} model
@@ -468,6 +459,7 @@ function chromeMarkup(C, model) {
   };
   return `<div class="bridge-chrome" data-anchor="bridge-bottom-frame">`
     + `<button class="btn ghost sm bridge-leave" type="button" data-act="leave">${esc(C.T(C.modeClock.active ? 'replay.stop' : 'shell.leave'))}</button>`
+    + cornersMarkup(model, C)
     + bridgeBottomStatusMarkup(model.bottomMessage || null, C, view)
     + claimButtonMarkup(model, C.T)
     + `<button class="btn ghost sm bridge-help-btn" type="button" data-act="help" aria-haspopup="dialog">${esc(C.T('chrome.help'))}</button>`
@@ -552,7 +544,7 @@ function historyMarkup(model, C) {
     return `<button class="bridge-call" type="button" data-act="review" data-call="${i}" data-seat="${num(c.seat)}"`
       + ` data-pair="${pairOf(num(c.seat))}" data-value="${esc(raw)}"`
       + ` aria-label="${esc(`${seatName(model.seats, model.names, num(c.seat, -1), model.viewer, T, model.replay)}: ${text}`)}"${explanationText(c.explanation, T) ? ` title="${esc(explanationText(c.explanation, T))}"` : ''}>`
-      + `<i>${esc(T(`bridge.seat_${DIRS[num(c.seat) % 4]}`).slice(0, 1))}</i> ${esc(text)}</button>`;
+      + `<i>${esc(seatName(model.seats, model.names, num(c.seat,-1), model.viewer, T, model.replay))}</i> ${esc(text)}</button>`;
   }).join('');
   return `<div class="bridge-calls" aria-label="${esc(T('bridge.auction'))}">${note}${cells}</div>`;
 }
@@ -658,7 +650,7 @@ function dummyMarkup(model, C) {
     const body = cards.map((t) => {
       const on = tap && model.legal.has(t);
       const label = esc(`${T('bridge.dummy')} · ${cardLabel(artToken(t))}`);
-      const face = cardFace(artToken(t), { legal: on, cls: 'bridge-face' });
+      const face = cardFace(artToken(t), { legal: on, trump: model.bridge.contract?.suit, cls: 'bridge-face' });
       return on
         ? `<button class="bridge-dummy-card tappable" type="button" data-act="play" data-dummy="1" data-card="${esc(t)}" aria-label="${label}">${face}</button>`
         : `<span class="bridge-dummy-card" data-dummy="1" data-card="${esc(t)}" role="img" aria-label="${label}">${face}</span>`;
@@ -666,9 +658,10 @@ function dummyMarkup(model, C) {
     return `<div class="bridge-dummy-row" data-suit="${suit}"><span class="bridge-dummy-suit">${esc(suitGlyph(suit))}</span>${body}</div>`;
   }).join('');
   const name = seatName(model.seats, model.names, seat, model.viewer, T, model.replay);
-  return `<div class="bridge-dummy" data-seat="${seat}" data-tappable="${tap ? 1 : 0}">`
-    + `<div class="bridge-dummy-head"><span class="bridge-chip" data-pair="${pairOf(seat)}">${esc(T(`bridge.seat_${DIRS[seat]}`).slice(0, 1))}</span>`
-    + `<b>${esc(T('bridge.dummy'))}</b> <span title="${esc(name)}">${esc(name)}</span></div>${rows}</div>`;
+  return `<div class="bridge-dummy" role="group" aria-labelledby="bridge-dummy-label" data-seat="${seat}" data-tappable="${tap ? 1 : 0}">`
+    + `<div class="bridge-dummy-head" id="bridge-dummy-label" title="${esc(T(`bridge.seat_${DIRS[seat]}`))}">`
+    + `<b>${esc(T('bridge.dummy'))}</b> <span title="${esc(name)}">${esc(name)}</span></div>`
+    + `<div class="bridge-dummy-fan">${rows}</div></div>`;
 }
 
 /**
@@ -692,8 +685,7 @@ function dummyTappable(model) {
 function bidMarkup(model, C, width, height) {
   const T = C.T;
   if (!model.canCall) return '';
-  // #307: the dock is open by default where the action band can hold it; a compact layout starts
-  // closed behind a centered opener. An explicit open/close choice (true/false) wins over that.
+  // An explicit choice wins over the initial viewport default.
   const open = model.bidOpen === null || model.bidOpen === undefined ? !dockCompact(width, height) : model.bidOpen;
   if (!open) {
     return `<button class="btn bridge-bid-cta" type="button" data-act="bid-open" aria-expanded="false">${esc(T('bridge.bid'))}</button>`;
@@ -706,13 +698,18 @@ function bidMarkup(model, C, width, height) {
   };
   const btn = (act, attrs, label, on, cls = '', code = '') => `<button class="bridge-bidbtn${cls}${on ? ' legal' : ' illegal'}" type="button" data-act="${act}" ${attrs}${on && code ? explain(code) : ''} data-state="${on ? 'active' : 'inactive'}"${on ? '' : ' disabled aria-disabled="true"'}>${label}</button>`;
   const special = btn('pass', '', esc(T('bridge.pass')), model.canPass, ' bridge-pass', 'P')
-    + btn('bid', 'data-bid="X"', esc(T('bridge.double')), model.legalBid.has('X'), ' bridge-x', 'X')
-    + btn('bid', 'data-bid="XX"', esc(T('bridge.redouble')), model.legalBid.has('XX'), ' bridge-xx', 'XX');
-  const grid = ['C', 'D', 'H', 'S', 'NT'].map((suit) => `<div class="bridge-bid-row" data-suit="${suit}">`
+    + ['X','XX'].map(code => {
+      const title = esc(T(code === 'X' ? 'bridge.double' : 'bridge.redouble'));
+      return btn('bid', `data-bid="${code}" aria-label="${title}" title="${title}"`, code,
+        model.legalBid.has(code), ` bridge-${code.toLowerCase()}`, code);
+    }).join('');
+  const grid = ['C', 'D', 'H', 'S', 'NT'].map((suit, strain) => `<div class="bridge-bid-row" data-suit="${suit}">`
     + [1, 2, 3, 4, 5, 6, 7].map((lvl) => {
       const code = `${lvl}${suit}`;
       const label = `${lvl}${suit === 'NT' ? esc(T('bridge.nt')) : esc(suitGlyph(suit))}`;
-      return btn('bid', `data-bid="${code}"`, label, model.legalBid.has(code), '', code);
+      // Short displays have two five-strain banks: levels 1–4 and 5–7.
+      const order = ((lvl-1)%4)*10 + (lvl>4 ? 5 : 0) + strain;
+      return btn('bid', `data-bid="${code}" style="--bid-order:${order}"`, label, model.legalBid.has(code), '', code);
     }).join('') + `</div>`).join('');
   const close = `<button class="btn ghost bridge-bid-close" type="button" data-act="bid-close" aria-expanded="true">${esc(T('help.close'))}</button>`;
   // The three latest calls ride inside the dock so they stay visible whatever the felt shows.
@@ -720,7 +717,7 @@ function bidMarkup(model, C, width, height) {
     const raw = String(c.call || '').toUpperCase();
     const label = `${seatName(model.seats, model.names, num(c.seat, -1), model.viewer, T, model.replay)}: ${raw === 'P' ? '-' : callText(raw, T)}`;
     return `<span class="bridge-dock-call" data-seat="${num(c.seat)}" data-value="${esc(raw)}" title="${esc(label)}" aria-label="${esc(label)}">`
-      + `<i>${esc(T(`bridge.seat_${DIRS[num(c.seat) % 4]}`).slice(0, 1))}</i> ${esc(raw === 'P' ? '-' : callText(raw, T))}</span>`;
+      + `<i>${esc(seatName(model.seats, model.names, num(c.seat,-1), model.viewer, T, model.replay))}</i> ${esc(raw === 'P' ? '-' : callText(raw, T))}</span>`;
   }).join('');
   const history = recent ? `<div class="bridge-dock-calls" aria-label="${esc(T('bridge.auction'))}">${recent}</div>` : '';
   return `<aside class="bridge-bidbox" role="group" aria-label="${esc(T('bridge.bid'))}">`
@@ -811,7 +808,7 @@ function rematchMarkup(model, C) {
 /**
  * @param {{doc: Document, host: Element, client: import('./core.mjs').ProtocolClient, T: Function,
  *   afterRender?: () => void}} ctx
- * @returns {{render: () => void, attach: () => () => void}}
+ * @returns {{render: () => void, refit: () => void, attach: () => () => void}}
  */
 export function mountBridgeTable(ctx) {
   const C = { ...ctx };
@@ -843,8 +840,7 @@ export function mountBridgeTable(ctx) {
   let dealIndex = handIndexOf(C.client.lastState);
   initBridgeTableExtras(model, C, rowKey);
   let disposed = false;
-  const stageFit = bridgeStageEnvelope();
-  let stageFitPending = false;
+  let stageLayout;
 
   const later = (fn, ms) => C.modeClock.later(() => { if (!disposed) fn(); }, ms);
   const clearLater = (id) => C.modeClock.cancel(id);
@@ -936,41 +932,32 @@ export function mountBridgeTable(ctx) {
     C.afterRender?.();
   }
 
-  /**
-   * #307: place the bid dock (or its opener) in viewport coordinates: centred on the viewport and on
-   * the midpoint between the screen top and the rendered hand top; when that does not fit it is
-   * bounded to the free band and scrolls natively (head + Close stay sticky). Idempotent, no observer.
-   */
+  /** Fixed controls use the visible intersection of the reserved seat-free lane. */
   function placeDock() {
-    const view = C.doc?.defaultView;
     const box = C.host.querySelector?.('.bridge-bidbox, .bridge-bid-cta');
-    const hand = C.host.querySelector?.('.bridge-hand');
-    if (!box || !hand || !view?.innerWidth || !box.getBoundingClientRect) return;
+    const ring = C.host.querySelector?.('.bridge-ring');
+    if (!stageLayout || !box || !ring?.getBoundingClientRect) return;
+    const viewport = measurePlayViewport(C.doc, C.host);
+    const r = ring.getBoundingClientRect();
+    const lane = stageLayout.action;
+    const x = Math.max(viewport.left, r.left + lane.x);
+    const y = Math.max(viewport.top, r.top + lane.y);
+    const space = {x, y, w: Math.min(viewport.right, r.left+lane.x+lane.w)-x,
+      h: Math.min(viewport.bottom, r.top+lane.y+lane.h)-y};
+    if (space.w <= 0 || space.h <= 0) return;
     const style = box.style;
-    const bottomOf = (sel) => {
-      const el = C.host.querySelector(sel);
-      return el ? el.getBoundingClientRect().bottom : 0;
-    };
-    const measure = () => {
-      style.maxHeight = ''; style.left = ''; style.top = '';
-      const rect = box.getBoundingClientRect();
-      if (!(rect.width > 0)) return null;
-      return dockPlacement({
-        viewW: view.innerWidth,
-        handTop: Math.min(hand.getBoundingClientRect().top, view.innerHeight),
-        topLimit: bottomOf('.bridge-strip'),
-        boxW: rect.width,
-        boxH: box.scrollHeight + (box.offsetHeight - box.clientHeight),
-      });
-    };
-    // #308: full grid first; only when it cannot fit drop the inactive choices (never a legal call)
+    style.maxHeight = '';
+    style.maxWidth = `${space.w}px`;
+    box.toggleAttribute('data-wide', stageLayout.short);
+    box.toggleAttribute('data-tight', space.h < 350);
     box.classList.remove('fit-active');
+    const opener = box.classList.contains('bridge-bid-cta');
+    const measure = () => (opener ? bidOpenerPlacement : bidPanelPlacement)(space, box.getBoundingClientRect());
     let place = measure();
-    if (place && !place.fits && box.querySelector('.bridge-bidbtn.illegal')) {
+    if (place.maxHeight !== null && box.querySelector('.bridge-bidbtn.illegal')) {
       box.classList.add('fit-active');
       place = measure();
     }
-    if (!place) return;
     if (place.maxHeight !== null) style.maxHeight = `${place.maxHeight}px`;
     style.left = `${place.left}px`;
     style.top = `${place.top}px`;
@@ -983,12 +970,8 @@ export function mountBridgeTable(ctx) {
     if (Math.abs(dy) > 0.25) style.top = `${place.top + dy}px`;
   }
 
-  /**
-   * Keep speech next to its chip, but outside the fixed bid dock when it opens.
-   * On phones the dock covers the side chips: their words use the clear band
-   * immediately below it, rather than disappearing under the controls. Shared
-   * bubble/pass animations remain untouched; translation moves both together.
-   */
+  /** Keep each word near its chip and clear of the reserved dock. The pass
+   * animation and the permanent Passed label share one measured footprint. */
   function placeSpeech() {
     const felt = C.host.querySelector('.bridge-felt');
     const words = [...C.host.querySelectorAll('.bridge-auction-word')];
@@ -996,8 +979,9 @@ export function mountBridgeTable(ctx) {
     const view = C.doc.defaultView;
     const feltRect = felt.getBoundingClientRect();
     const scrollRect = C.host.querySelector('.bridge-scroll').getBoundingClientRect();
-    let bounds = { left: Math.max(0, feltRect.left, scrollRect.left), top: Math.max(0, feltRect.top, scrollRect.top),
-      right: Math.min(view.innerWidth, feltRect.right, scrollRect.right), bottom: Math.min(view.innerHeight, feltRect.bottom, scrollRect.bottom) };
+    const visible = measurePlayViewport(C.doc, C.host);
+    const bounds = { left: Math.max(visible.left, feltRect.left, scrollRect.left), top: Math.max(visible.top, feltRect.top, scrollRect.top),
+      right: Math.min(visible.right, feltRect.right, scrollRect.right), bottom: Math.min(visible.bottom, feltRect.bottom, scrollRect.bottom) };
     const obstacles = [...C.host.querySelectorAll('.bridge-seat, .bridge-stack, .bridge-corner, .bridge-cardbtn, .bridge-play-card, .bridge-dummy, .bridge-calls, .bridge-strip, .bridge-chrome, .bridge-bottom-status, .bridge-bidbox, .bridge-bid-cta')]
       .map((el) => el.getBoundingClientRect()).filter((r) => r.width && r.height);
     const gap = 6;
@@ -1040,16 +1024,10 @@ export function mountBridgeTable(ctx) {
       }
       return false;
     };
-    if (!fit(0)) {
-      // Below the visible floor, keep words on the pannable felt rather than
-      // covering the fixed controls. Scrolling recomputes the visible solution.
-      bounds = feltRect;
-      attempts = 0;
-      fit(0);
-    }
+    fit(0);
     words.forEach((word, i) => {
       const base = boxes[i], at = placed[i];
-      if (!at) return; // Below the designed floor the existing felt remains touch-scrollable.
+      if (!at) return; // Retain the seat-relative CSS anchor.
       word.style.translate = `${at.left - base.left}px ${at.top - base.top}px`;
       word.classList.toggle('bridge-auction-word--shifted', Math.abs(at.left - base.left) > 1 || Math.abs(at.top - base.top) > 1);
     });
@@ -1062,39 +1040,37 @@ export function mountBridgeTable(ctx) {
     if (target && typeof target.focus === 'function') target.focus({ preventScroll: true });
   }
 
-  /**
-   * #306: reserve the initial mounted history/dummy budget for this viewport.
-   * Later bands remain in the scroller, but cannot move the seats or cross.
-   * Below the floor the extra is 0 and the scroller pans by touch.
-   */
-  function fitStage(commit = false) {
-    const scroll = C.host.querySelector?.('.bridge-scroll');
-    const view = C.doc?.defaultView;
-    if (!scroll || !view?.getComputedStyle || !(scroll.clientHeight > 0)) return;
-    const rootStyle = view.getComputedStyle(C.doc.documentElement);
-    const hostStyle = view.getComputedStyle(C.host);
-    const key = [view.innerWidth, view.innerHeight, view.visualViewport?.width, view.visualViewport?.height,
-      view.visualViewport?.scale, scroll.clientHeight, rootStyle.fontSize, hostStyle.getPropertyValue('--ts'), C.doc.documentElement.lang].join(':');
-    const fit = stageFit(key, scroll.clientHeight, () => {
-      const kids = [...scroll.children];
-      const othersH = kids.filter((el) => !el.classList.contains('bridge-felt'))
-        .reduce((sum, el) => sum + el.offsetHeight, 0);
-      const gap = parseFloat(view.getComputedStyle(scroll).rowGap) || 0;
-      return { othersH, gaps: gap * Math.max(0, kids.length - 1) };
-    }, commit || !view.requestAnimationFrame);
-    const value = `${fit.value}px`;
-    // The shell attaches after the first render. Correct its height once on
-    // the next frame, retaining the original reserved bands if state changed.
-    if (fit.pending && !stageFitPending && view.requestAnimationFrame) {
-      stageFitPending = true;
-      view.requestAnimationFrame(() => {
-        stageFitPending = false;
-        if (!disposed) { fitStage(true); placeDock(); placeSpeech(); }
-      });
+  /** Header, exposed hand, viewer hand and footer are real grid tracks.
+   * Only the remaining inner felt is available for the ring and bidding. */
+  function fitStage() {
+    const ring = C.host.querySelector?.('.bridge-ring');
+    if (!ring?.clientWidth || !C.doc.defaultView?.getComputedStyle) return;
+    const fan = bridgeFan(ring.clientWidth, C.host.classList.contains('compact-table') || ring.clientWidth < 560);
+    C.host.style.setProperty('--mirror-w', `${fan.cardW}px`);
+    C.host.style.setProperty('--mirror-h', `${fan.cardH}px`);
+    C.host.style.setProperty('--mirror-overlap', `${fan.cardW-fan.step}px`);
+    if (!ring.clientHeight) return;
+    const layout = bridgeStageLayout(ring.clientWidth, ring.clientHeight, model.phase === 'auction');
+    stageLayout = layout;
+    ring.toggleAttribute('data-small', layout.compact);
+    ring.toggleAttribute('data-wings', layout.wing);
+    const put = (el, r) => {
+      if (!el) return;
+      Object.assign(el.style, {left:`${r.x}px`,top:`${r.y}px`,width:`${r.w}px`,height:`${r.h}px`,right:'auto',bottom:'auto'});
+    };
+    const cross = layout.cross;
+    const trick = ring.querySelector('.bridge-trick');
+    put(trick, {...cross, x:cross.x+cross.w/2, y:cross.y+cross.h/2});
+    for (const [slot, chip] of Object.entries(layout.chips)) {
+      for (const el of ring.querySelectorAll(`.bridge-seat.slot-${slot},.bridge-auction-speech.slot-${slot}`)) put(el,chip);
+      if (layout.stacks[slot]) put(ring.querySelector(`.bridge-stack.slot-${slot}`),layout.stacks[slot]);
+      const card = layout.slots[slot];
+      const cell = trick?.querySelector(`.bridge-trick-slot.slot-${slot}`);
+      put(cell, {...card,x:card.x-cross.x,y:card.y-cross.y});
+      if (cell) cell.style.transform = 'none';
     }
-    if (C.host.style.getPropertyValue('--bridge-extra') !== value) {
-      C.host.style.setProperty('--bridge-extra', value);
-    }
+    ring.style.setProperty('--bridge-play-w', `${layout.slots.top.w}px`);
+    ring.style.setProperty('--bridge-play-h', `${layout.slots.top.h}px`);
   }
 
   /** @param {Array<Record<string, unknown>>} rows */
@@ -1152,6 +1128,11 @@ export function mountBridgeTable(ctx) {
     const box = C.host.querySelector?.('.bridge-bid-explain');
     if (!box) return;
     const said = btn && !btn.disabled ? btn.dataset?.explain || '' : '';
+    const status = C.host.querySelector('.bridge-bottom-status')?.getBoundingClientRect?.();
+    if (said && status) {
+      // Tight docks use the transient footer message lane, never a bid cell.
+      for (const key of ['left','top','width','height']) box.style.setProperty(`--tip-${key}`, `${status[key]}px`);
+    }
     box.textContent = said;
     if (said) box.removeAttribute?.('data-empty'); else box.setAttribute?.('data-empty', '1');
   }
@@ -1276,6 +1257,17 @@ export function mountBridgeTable(ctx) {
       if (act === 'rematch-no' && typeof C.onDeclineRematch === 'function') C.onDeclineRematch();
       else render();
     }
+  }
+
+  function refit() {
+    if (disposed) return;
+    // A rotation must not turn an implicitly open dock into a closed one.
+    if (model.canCall && model.bidOpen == null) model.bidOpen = Boolean(C.host.querySelector('.bridge-bidbox'));
+    motion.cancelFlights();
+    render();
+    C.doc?.defaultView?.requestAnimationFrame?.(() => {
+      if (!disposed) { fitStage(); placeDock(); placeSpeech(); }
+    });
   }
 
   function attach() {
@@ -1411,8 +1403,7 @@ export function mountBridgeTable(ctx) {
     // The shell's own resize handler may flip the compact class after this one: refit once more
     // on the next frame (fitStage is idempotent, no observer loop).
     const view = C.doc?.defaultView;
-    const onResize = () => { motion.cancelFlights(); render(); view?.requestAnimationFrame?.(() => { if (!disposed) { fitStage(); placeDock(); placeSpeech(); } }); };
-    view?.addEventListener?.('resize', onResize);
+    if (!C.coordinated) view?.addEventListener?.('resize', refit);
     C.host.addEventListener('click', onClick);
     C.host.addEventListener('scroll', placeSpeech, true);
     for (const type of ['mouseover', 'focusin', 'mouseout', 'focusout']) C.host.addEventListener(type, type.endsWith('out') ? hideTip : showTip);
@@ -1424,7 +1415,7 @@ export function mountBridgeTable(ctx) {
       disposed = true;
       C.modeClock.dispose();
       messages.dispose();
-      view?.removeEventListener?.('resize', onResize);
+      view?.removeEventListener?.('resize', refit);
       motion.reset();
       C.host.removeEventListener('click', onClick);
       C.host.removeEventListener('scroll', placeSpeech, true);
@@ -1435,5 +1426,5 @@ export function mountBridgeTable(ctx) {
   }
 
   render();
-  return { render, attach };
+  return { render, attach, refit };
 }
