@@ -50,7 +50,7 @@ struct LocalWebView: NativeWebView {
         }
         if context.coordinator.onlineRetryTrigger != navState.onlineRetryTrigger {
             context.coordinator.onlineRetryTrigger = navState.onlineRetryTrigger
-            if let url = navState.failedOnlineURL {
+            if let url = navState.onlineRetryURL {
                 webView.load(URLRequest(url: url))
             }
             return
@@ -79,9 +79,9 @@ struct LocalWebView: NativeWebView {
         var backToLocalTrigger: Int
         var onlineRetryTrigger: Int
         var lastLocalURL: URL?
-        var lastRequestedURL: URL?
         private let recovery: WebViewRecovery
         private let navState: WebViewNavigationState
+        private let requests = WebViewRequestTracker()
         private var retryTask: Task<Void, Never>?
         private let engine: AppleEngineService
         init(port: Int, engine: AppleEngineService, loadFailed: Binding<Bool>,
@@ -97,6 +97,7 @@ struct LocalWebView: NativeWebView {
         }
 
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            requests.clear()
             retryTask?.cancel()
             guard recovery.state.shouldRetryAfterWebContentTermination() else {
                 loadFailed.wrappedValue = true
@@ -140,32 +141,53 @@ struct LocalWebView: NativeWebView {
             webView.load(URLRequest(url: url))
         }
 
+        func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+            guard let navigation, let pending = requests.pending else { return }
+            let id = navState.beginNavigation(to: pending.url, localPort: port)
+            requests.started(navigation, navigationID: id)
+        }
+
+        func webView(_ webView: WKWebView, didReceiveServerRedirectForProvisionalNavigation navigation: WKNavigation!) {
+            guard let navigation else { return }
+            requests.redirected(navigation, activeNavigationID: navState.activeNavigationID)
+            guard let request = requests.request(for: navigation) else { return }
+            navState.commitNavigation(to: request.url, localPort: port, navigationID: request.id)
+        }
+
         func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
-            navState.commitNavigation(to: webView.url, localPort: port)
+            guard let navigation, let request = requests.request(for: navigation) else { return }
+            navState.commitNavigation(to: webView.url, localPort: port, navigationID: request.id)
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            guard let navigation, let request = requests.request(for: navigation) else { return }
+            defer { requests.remove(navigation) }
+            guard request.id == navState.activeNavigationID else { return }
             retryTask?.cancel()
             recovery.state.navigationSucceeded()
             loadFailed.wrappedValue = false
-            navState.commitNavigation(to: webView.url, localPort: port)
+            navState.commitNavigation(to: webView.url, localPort: port, navigationID: request.id)
         }
 
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-            retryLocalFailure(webView, error: error)
+            handleFailure(webView, navigation: navigation, error: error)
         }
 
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-            retryLocalFailure(webView, error: error)
+            handleFailure(webView, navigation: navigation, error: error)
         }
 
-        private func retryLocalFailure(_ webView: WKWebView, error: Error) {
+        private func handleFailure(_ webView: WKWebView, navigation: WKNavigation?, error: Error) {
+            guard let navigation, let request = requests.request(for: navigation) else { return }
+            defer { requests.remove(navigation) }
+            guard request.id == navState.activeNavigationID else { return }
             let failure = error as NSError
             let url = (failure.userInfo[NSURLErrorFailingURLErrorKey] as? URL) ??
                 (failure.userInfo[NSURLErrorFailingURLStringErrorKey] as? String).flatMap(URL.init(string:)) ??
-                lastRequestedURL ?? webView.url ?? lastLocalURL
+                request.url
             let cancelled = failure.domain == NSURLErrorDomain && failure.code == NSURLErrorCancelled
-            navState.navigationFailed(url: url, localPort: port, cancelled: cancelled)
+            navState.navigationFailed(url: url, httpMethod: request.httpMethod,
+                                      navigationID: request.id, cancelled: cancelled)
             let shouldRetry = recovery.state.shouldRetryAfterFailure(url: url, localPort: engine.port, cancelled: cancelled)
             if recovery.state.loadFailed {
                 retryTask?.cancel()
@@ -203,14 +225,14 @@ struct LocalWebView: NativeWebView {
             let isOnline = AppleUrlRouter.isOnlineURL(url)
             guard isBlank || isLocal || isOnline else { decisionHandler(.cancel); return }
             if isLocal { lastLocalURL = url }
-            if (action.targetFrame == nil || action.targetFrame?.isMainFrame == true) && !isBlank {
-                lastRequestedURL = url
-                navState.beginNavigation(to: url, localPort: port)
-            }
             if action.targetFrame == nil {
                 webView.load(action.request)
                 decisionHandler(.cancel)
             } else {
+                if action.targetFrame?.isMainFrame == true && !isBlank {
+                    requests.prepare(url: url, httpMethod: action.request.httpMethod,
+                                     mayBeRedirect: action.navigationType == .other)
+                }
                 decisionHandler(.allow)
             }
         }

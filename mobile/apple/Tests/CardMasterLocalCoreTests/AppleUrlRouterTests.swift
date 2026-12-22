@@ -63,16 +63,16 @@ final class AppleUrlRouterTests: XCTestCase {
         let online = URL(string: "https://cardmaster.plaureano.com/?client=app")!
         let local = URL(string: "http://127.0.0.1:1234/")!
 
-        first.beginNavigation(to: online, localPort: 1234)
+        let onlineID = first.beginNavigation(to: online, localPort: 1234)
         XCTAssertTrue(first.isViewingOnline)
         XCTAssertFalse(second.isViewingOnline)
-        first.commitNavigation(to: online, localPort: 1234)
+        first.commitNavigation(to: online, localPort: 1234, navigationID: onlineID)
         XCTAssertTrue(first.isViewingOnline)
         first.requestBackToLocal()
         XCTAssertEqual(first.backToLocalTrigger, 1)
         XCTAssertEqual(second.backToLocalTrigger, 0)
-        first.beginNavigation(to: local, localPort: 1234)
-        first.commitNavigation(to: local, localPort: 1234)
+        let localID = first.beginNavigation(to: local, localPort: 1234)
+        first.commitNavigation(to: local, localPort: 1234, navigationID: localID)
         XCTAssertFalse(first.isViewingOnline)
     }
 
@@ -80,21 +80,24 @@ final class AppleUrlRouterTests: XCTestCase {
         let state = WebViewNavigationState()
         let online = URL(string: "https://appleid.apple.com/auth/authorize")!
         let local = URL(string: "http://127.0.0.1:1234/")!
-        state.beginNavigation(to: online, localPort: 1234)
-        state.navigationFailed(url: online, localPort: 1234, cancelled: false)
+        let onlineID = state.beginNavigation(to: online, localPort: 1234)
+        state.navigationFailed(url: online, httpMethod: "GET", navigationID: onlineID, cancelled: false)
         XCTAssertTrue(state.isViewingOnline)
         XCTAssertTrue(state.onlineLoadFailed)
         XCTAssertEqual(state.failedOnlineURL, online)
         state.requestOnlineRetry()
         XCTAssertEqual(state.onlineRetryTrigger, 1)
         XCTAssertFalse(state.onlineLoadFailed)
-        state.navigationFailed(url: online, localPort: 1234, cancelled: false)
+        state.navigationFailed(url: online, httpMethod: "GET", navigationID: onlineID, cancelled: false)
+        XCTAssertFalse(state.onlineLoadFailed)
+        let retryID = state.beginNavigation(to: online, localPort: 1234)
+        state.navigationFailed(url: online, httpMethod: "GET", navigationID: retryID, cancelled: false)
         state.requestBackToLocal()
         XCTAssertFalse(state.onlineLoadFailed)
         XCTAssertNil(state.failedOnlineURL)
         XCTAssertEqual(state.backToLocalTrigger, 1)
         state.beginNavigation(to: local, localPort: 1234)
-        state.navigationFailed(url: online, localPort: 1234, cancelled: true)
+        state.navigationFailed(url: online, httpMethod: "GET", navigationID: onlineID, cancelled: true)
         XCTAssertFalse(state.isViewingOnline)
         XCTAssertFalse(state.onlineLoadFailed)
     }
@@ -102,10 +105,112 @@ final class AppleUrlRouterTests: XCTestCase {
     func testLateOnlineFailureDoesNotUndoReturnToLocal() {
         let state = WebViewNavigationState()
         let online = URL(string: "https://cardmaster.plaureano.com/")!
-        state.beginNavigation(to: online, localPort: 1234)
+        let onlineID = state.beginNavigation(to: online, localPort: 1234)
         state.requestBackToLocal()
-        state.navigationFailed(url: online, localPort: 1234, cancelled: false)
+        state.navigationFailed(url: online, httpMethod: "GET", navigationID: onlineID, cancelled: false)
         XCTAssertFalse(state.isViewingOnline)
         XCTAssertFalse(state.onlineLoadFailed)
+    }
+
+    func testSupersededOnlineFailureDoesNotReplaceCurrentNavigation() {
+        let state = WebViewNavigationState()
+        let first = URL(string: "https://cardmaster.plaureano.com/first")!
+        let second = URL(string: "https://appleid.apple.com/second")!
+        let firstID = state.beginNavigation(to: first, localPort: 1234)
+        let secondID = state.beginNavigation(to: second, localPort: 1234)
+        state.navigationFailed(url: first, httpMethod: "GET", navigationID: firstID, cancelled: false)
+        XCTAssertFalse(state.onlineLoadFailed)
+        XCTAssertNil(state.failedOnlineURL)
+        state.commitNavigation(to: URL(string: "http://127.0.0.1:1234/"), localPort: 1234, navigationID: firstID)
+        XCTAssertTrue(state.isViewingOnline)
+        state.navigationFailed(url: second, httpMethod: "GET", navigationID: secondID, cancelled: false)
+        XCTAssertEqual(state.failedOnlineURL, second)
+    }
+
+    func testSameURLFailureIsIgnoredWhenItsNavigationWasSuperseded() {
+        let state = WebViewNavigationState()
+        let url = URL(string: "https://cardmaster.plaureano.com/")!
+        let oldID = state.beginNavigation(to: url, localPort: 1234)
+        let newID = state.beginNavigation(to: url, localPort: 1234)
+        state.navigationFailed(url: url, httpMethod: "POST", navigationID: oldID, cancelled: false)
+        XCTAssertFalse(state.onlineLoadFailed)
+        state.navigationFailed(url: url, httpMethod: "GET", navigationID: newID, cancelled: false)
+        XCTAssertTrue(state.onlineLoadFailed)
+    }
+
+    func testRetryDestinationAvoidsUnsafeRequests() {
+        let normal = URL(string: "https://cardmaster.plaureano.com/table")!
+        let callback = URL(string: "https://cardmaster.plaureano.com")!
+            .appendingPathComponent("api").appendingPathComponent("auth")
+            .appendingPathComponent("apple").appendingPathComponent("callback")
+        let entry = URL(string: "https://cardmaster.plaureano.com/?client=app")!
+        XCTAssertEqual(AppleUrlRouter.onlineEntryURL, entry)
+        XCTAssertEqual(AppleUrlRouter.retryURL(for: normal, httpMethod: "post"), entry)
+        XCTAssertEqual(AppleUrlRouter.retryURL(for: normal, httpMethod: "DELETE"), entry)
+        XCTAssertEqual(AppleUrlRouter.retryURL(for: callback, httpMethod: "GET"), entry)
+        XCTAssertEqual(AppleUrlRouter.retryURL(for: normal, httpMethod: "get"), normal)
+        XCTAssertEqual(AppleUrlRouter.retryURL(for: normal, httpMethod: nil), normal)
+    }
+
+    func testRetryStateUsesFailedRequestMethod() {
+        let state = WebViewNavigationState()
+        let url = URL(string: "https://cardmaster.plaureano.com/submit")!
+        let id = state.beginNavigation(to: url, localPort: 1234)
+        state.navigationFailed(url: url, httpMethod: "POST", navigationID: id, cancelled: false)
+        XCTAssertEqual(state.onlineRetryURL, URL(string: "https://cardmaster.plaureano.com/?client=app")!)
+        state.requestBackToLocal()
+        XCTAssertNil(state.onlineRetryURL)
+    }
+
+    func testRequestTrackerKeepsMethodWithItsNavigation() {
+        let tracker = WebViewRequestTracker()
+        let first = NSObject()
+        let second = NSObject()
+        let firstURL = URL(string: "https://cardmaster.plaureano.com/one")!
+        let secondURL = URL(string: "https://cardmaster.plaureano.com/two")!
+        tracker.prepare(url: firstURL, httpMethod: "POST", mayBeRedirect: false)
+        tracker.started(first, navigationID: 1)
+        tracker.prepare(url: secondURL, httpMethod: "GET", mayBeRedirect: false)
+        tracker.started(second, navigationID: 2)
+        XCTAssertEqual(tracker.request(for: first)?.id, 1)
+        XCTAssertEqual(tracker.request(for: first)?.httpMethod, "POST")
+        XCTAssertEqual(tracker.request(for: second)?.id, 2)
+        XCTAssertEqual(tracker.request(for: second)?.url, secondURL)
+        tracker.remove(first)
+        XCTAssertNil(tracker.request(for: first))
+        XCTAssertEqual(tracker.request(for: second)?.id, 2)
+    }
+
+    func testRequestTrackerKeepsRedirectWithItsNavigation() {
+        let tracker = WebViewRequestTracker()
+        let navigation = NSObject()
+        let firstURL = URL(string: "https://cardmaster.plaureano.com/one")!
+        let redirectURL = URL(string: "https://appleid.apple.com/next")!
+        tracker.prepare(url: firstURL, httpMethod: "POST", mayBeRedirect: false)
+        tracker.started(navigation, navigationID: 1)
+        tracker.prepare(url: redirectURL, httpMethod: "GET", mayBeRedirect: true)
+        tracker.redirected(navigation, activeNavigationID: 1)
+        XCTAssertEqual(tracker.request(for: navigation)?.id, 1)
+        XCTAssertEqual(tracker.request(for: navigation)?.url, redirectURL)
+        XCTAssertEqual(tracker.request(for: navigation)?.httpMethod, "GET")
+    }
+
+    func testRequestTrackerDoesNotAttachStaleRedirectToCurrentNavigation() {
+        let tracker = WebViewRequestTracker()
+        let old = NSObject()
+        let current = NSObject()
+        let first = URL(string: "https://cardmaster.plaureano.com/one")!
+        let second = URL(string: "https://cardmaster.plaureano.com/two")!
+        let third = URL(string: "https://appleid.apple.com/three")!
+        tracker.prepare(url: first, httpMethod: "POST", mayBeRedirect: false)
+        tracker.started(old, navigationID: 1)
+        tracker.prepare(url: second, httpMethod: "GET", mayBeRedirect: false)
+        tracker.started(current, navigationID: 2)
+        tracker.prepare(url: third, httpMethod: "GET", mayBeRedirect: true)
+        tracker.redirected(old, activeNavigationID: 2)
+        XCTAssertEqual(tracker.request(for: old)?.url, first)
+        XCTAssertEqual(tracker.request(for: current)?.url, second)
+        tracker.redirected(current, activeNavigationID: 2)
+        XCTAssertEqual(tracker.request(for: current)?.url, third)
     }
 }
