@@ -150,8 +150,8 @@ struct LocalWebView: NativeWebView {
             guard let navigation else { return }
             let redirected = requests.redirected(navigation, actualURL: webView.url,
                                                   activeNavigationID: navState.activeNavigationID)
-            guard let request = redirected ?? requests.request(for: navigation) else { return }
-            navState.commitNavigation(to: webView.url, localPort: port, navigationID: request.id)
+            guard let request = redirected, request.id != 0, request.id == navState.activeNavigationID else { return }
+            navState.activatePendingNavigation(to: request.url, localPort: port, navigationID: request.id)
         }
 
         func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {

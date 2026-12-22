@@ -53,7 +53,6 @@ final class WebViewRequestTracker {
 
     private(set) var latestAllowedRequest: Request?
     private var requests: [ObjectIdentifier: Tracked] = [:]
-    private var latestStarted: ObjectIdentifier?
 
     func prepare(url: URL, httpMethod: String?, navigationID: UInt64) {
         latestAllowedRequest = Request(id: navigationID, url: url, httpMethod: httpMethod)
@@ -61,39 +60,24 @@ final class WebViewRequestTracker {
 
     @discardableResult
     func started(_ navigation: AnyObject, actualURL: URL?, activeNavigationID: UInt64) -> Request? {
-        guard let request = latestAllowedRequest, let actualURL,
-              request.id == activeNavigationID, request.url == actualURL else { return nil }
+        guard let request = latestAllowedRequest,
+              request.id != 0, request.id == activeNavigationID else { return nil }
         requests[ObjectIdentifier(navigation)] = Tracked(navigation: navigation, request: request)
-        latestStarted = ObjectIdentifier(navigation)
         latestAllowedRequest = nil
-        return request
-    }
-
-    private func startedUnknown(_ navigation: AnyObject, navigationID: UInt64, url: URL?) -> Request {
-        let request = Request(id: navigationID, url: url, httpMethod: "UNKNOWN")
-        requests[ObjectIdentifier(navigation)] = Tracked(navigation: navigation, request: request)
-        latestStarted = ObjectIdentifier(navigation)
         return request
     }
 
     @discardableResult
     func startNavigation(_ navigation: AnyObject, actualURL: URL?, state: WebViewNavigationState,
                          localPort: Int) -> Request {
-        if let allowed = latestAllowedRequest {
-            if let request = started(navigation, actualURL: actualURL, activeNavigationID: state.activeNavigationID) {
-                state.activatePendingNavigation(to: actualURL, localPort: localPort, navigationID: request.id)
-                return request
-            }
-            if allowed.id != state.activeNavigationID {
-                latestAllowedRequest = nil
-            }
-            let retired = Request(id: 0, url: actualURL, httpMethod: "UNKNOWN")
-            requests[ObjectIdentifier(navigation)] = Tracked(navigation: navigation, request: retired)
-            return retired
+        if let request = started(navigation, actualURL: actualURL, activeNavigationID: state.activeNavigationID) {
+            state.activatePendingNavigation(to: request.url, localPort: localPort, navigationID: request.id)
+            return request
         }
-        let id = state.beginPendingNavigation()
-        state.activatePendingNavigation(to: actualURL, localPort: localPort, navigationID: id)
-        return startedUnknown(navigation, navigationID: id, url: actualURL)
+        latestAllowedRequest = nil
+        let retired = Request(id: 0, url: actualURL, httpMethod: "UNKNOWN")
+        requests[ObjectIdentifier(navigation)] = Tracked(navigation: navigation, request: retired)
+        return retired
     }
 
     @discardableResult
@@ -101,8 +85,7 @@ final class WebViewRequestTracker {
         let key = ObjectIdentifier(navigation)
         guard let tracked = requests[key] else { return nil }
         var id = tracked.request.id
-        if key == latestStarted, id != 0, let allowed = latestAllowedRequest, let actualURL,
-           allowed.id == activeNavigationID, allowed.url == actualURL {
+        if let allowed = latestAllowedRequest, allowed.id > id, allowed.id == activeNavigationID {
             id = allowed.id
             latestAllowedRequest = nil
         }
@@ -128,12 +111,10 @@ final class WebViewRequestTracker {
     func remove(_ navigation: AnyObject) {
         let key = ObjectIdentifier(navigation)
         requests.removeValue(forKey: key)
-        if latestStarted == key { latestStarted = nil }
     }
 
     func clear() {
         latestAllowedRequest = nil
-        latestStarted = nil
         requests.removeAll()
     }
 }

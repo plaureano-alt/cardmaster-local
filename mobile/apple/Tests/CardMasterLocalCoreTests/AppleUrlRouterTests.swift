@@ -196,7 +196,7 @@ final class AppleUrlRouterTests: XCTestCase {
         XCTAssertEqual(tracker.request(for: navigation)?.httpMethod, "UNKNOWN")
     }
 
-    func testRequestTrackerDoesNotAttachStaleRedirectToCurrentNavigation() {
+    func testRedirectClaimsActivePolicyOnTrackedNavigation() {
         let tracker = WebViewRequestTracker()
         let old = NSObject()
         let current = NSObject()
@@ -209,13 +209,16 @@ final class AppleUrlRouterTests: XCTestCase {
         tracker.started(current, actualURL: second, activeNavigationID: 2)
         tracker.prepare(url: third, httpMethod: "GET", navigationID: 3)
         tracker.redirected(old, actualURL: first, activeNavigationID: 3)
+        XCTAssertEqual(tracker.request(for: old)?.id, 3)
         XCTAssertEqual(tracker.request(for: old)?.url, first)
+        XCTAssertEqual(tracker.request(for: current)?.id, 2)
         XCTAssertEqual(tracker.request(for: current)?.url, second)
+        XCTAssertNil(tracker.latestAllowedRequest)
         tracker.redirected(current, actualURL: third, activeNavigationID: 3)
         XCTAssertEqual(tracker.request(for: current)?.url, third)
     }
 
-    func testOverlappingPolicyActionsOnlyMatchLatestURL() {
+    func testOverlappingPolicyActionsClaimLatestRequestRegardlessOfObservedURL() {
         let tracker = WebViewRequestTracker()
         let first = NSObject()
         let second = NSObject()
@@ -224,11 +227,12 @@ final class AppleUrlRouterTests: XCTestCase {
         tracker.prepare(url: firstURL, httpMethod: "POST", navigationID: 1)
         tracker.prepare(url: secondURL, httpMethod: "GET", navigationID: 2)
         tracker.started(first, actualURL: firstURL, activeNavigationID: 2)
-        XCTAssertNil(tracker.request(for: first))
+        XCTAssertEqual(tracker.request(for: first)?.id, 2)
+        XCTAssertEqual(tracker.request(for: first)?.url, secondURL)
         tracker.started(second, actualURL: secondURL, activeNavigationID: 2)
-        XCTAssertEqual(tracker.request(for: second)?.id, 2)
+        XCTAssertNil(tracker.request(for: second))
         XCTAssertEqual(tracker.method(for: first, actualURL: firstURL), "UNKNOWN")
-        XCTAssertEqual(tracker.method(for: second, actualURL: secondURL), "GET")
+        XCTAssertEqual(tracker.method(for: first, actualURL: secondURL), "GET")
     }
 
     func testSupersededUnstartedActionDoesNotClassifyNewStart() {
@@ -274,7 +278,7 @@ final class AppleUrlRouterTests: XCTestCase {
         XCTAssertEqual(state.failedOnlineURL, second)
     }
 
-    func testDelayedStartCannotSupersedeNewerPolicy() {
+    func testStartedOldNavigationFailureCannotSupersedeNewerPolicy() {
         let state = WebViewNavigationState()
         let tracker = WebViewRequestTracker()
         let old = NSObject()
@@ -283,10 +287,10 @@ final class AppleUrlRouterTests: XCTestCase {
         let second = URL(string: "https://cardmaster.plaureano.com/second")!
         let firstID = state.beginPendingNavigation()
         tracker.prepare(url: first, httpMethod: "GET", navigationID: firstID)
+        let id = tracker.startNavigation(old, actualURL: first, state: state, localPort: 1234).id
         let secondID = state.beginPendingNavigation()
         tracker.prepare(url: second, httpMethod: "GET", navigationID: secondID)
-        let id = tracker.startNavigation(old, actualURL: first, state: state, localPort: 1234).id
-        XCTAssertEqual(id, 0)
+        XCTAssertEqual(id, firstID)
         state.navigationFailed(url: first, httpMethod: "GET", navigationID: id, cancelled: false)
         XCTAssertEqual(state.activeNavigationID, secondID)
         XCTAssertFalse(state.onlineLoadFailed)
@@ -342,7 +346,7 @@ final class AppleUrlRouterTests: XCTestCase {
         XCTAssertFalse(state.onlineLoadFailed)
     }
 
-    func testOldRedirectKeepsNewerAllowedRequest() {
+    func testRedirectDoesNotClaimInactiveAllowedRequest() {
         let tracker = WebViewRequestTracker()
         let state = WebViewNavigationState()
         let old = NSObject()
@@ -354,7 +358,8 @@ final class AppleUrlRouterTests: XCTestCase {
         tracker.startNavigation(old, actualURL: first, state: state, localPort: 1234)
         let nextID = state.beginPendingNavigation()
         tracker.prepare(url: next, httpMethod: "GET", navigationID: nextID)
-        tracker.redirected(old, actualURL: redirect, activeNavigationID: nextID)
+        state.invalidateNavigation()
+        tracker.redirected(old, actualURL: redirect, activeNavigationID: state.activeNavigationID)
         XCTAssertEqual(tracker.request(for: old)?.id, oldID)
         XCTAssertEqual(tracker.request(for: old)?.url, redirect)
         XCTAssertEqual(tracker.method(for: old, actualURL: redirect), "UNKNOWN")
@@ -372,6 +377,82 @@ final class AppleUrlRouterTests: XCTestCase {
         let request = tracker.startNavigation(old, actualURL: online, state: state, localPort: 1234)
         XCTAssertEqual(request.id, 0)
         XCTAssertFalse(state.isViewingOnline)
+        XCTAssertNil(tracker.latestAllowedRequest)
+    }
+
+    func testOnlineStartUsesAllowedURLWhenWebViewURLIsStaleOrNil() {
+        let online = URL(string: "https://cardmaster.plaureano.com/table")!
+        let local = URL(string: "http://127.0.0.1:1234/")!
+        for actualURL: URL? in [nil, local] {
+            let tracker = WebViewRequestTracker()
+            let state = WebViewNavigationState()
+            let navigation = NSObject()
+            let id = state.beginPendingNavigation()
+            tracker.prepare(url: online, httpMethod: "GET", navigationID: id)
+            let request = tracker.startNavigation(navigation, actualURL: actualURL, state: state, localPort: 1234)
+            XCTAssertEqual(request.id, id)
+            XCTAssertEqual(request.url, online)
+            XCTAssertEqual(tracker.request(for: navigation)?.url, online)
+            XCTAssertNil(tracker.latestAllowedRequest)
+            XCTAssertTrue(state.isViewingOnline)
+            let failureURL = tracker.failureURL(for: navigation, errorURL: nil, webViewURL: local)
+            state.navigationFailed(url: failureURL, httpMethod: tracker.method(for: navigation, actualURL: failureURL),
+                                   navigationID: request.id, cancelled: false)
+            XCTAssertTrue(state.onlineLoadFailed)
+            XCTAssertEqual(state.failedOnlineURL, online)
+            XCTAssertEqual(state.onlineRetryURL, online)
+            XCTAssertTrue(state.isViewingOnline)
+            state.requestBackToLocal()
+            XCTAssertEqual(state.backToLocalTrigger, 1)
+            XCTAssertFalse(state.isViewingOnline)
+        }
+    }
+
+    func testDelayedStartAfterCurrentStartIsRetired() {
+        let tracker = WebViewRequestTracker()
+        let state = WebViewNavigationState()
+        let old = NSObject()
+        let current = NSObject()
+        let first = URL(string: "https://cardmaster.plaureano.com/first")!
+        let second = URL(string: "https://appleid.apple.com/second")!
+        let firstID = state.beginPendingNavigation()
+        tracker.prepare(url: first, httpMethod: "POST", navigationID: firstID)
+        let secondID = state.beginPendingNavigation()
+        tracker.prepare(url: second, httpMethod: "GET", navigationID: secondID)
+        let currentRequest = tracker.startNavigation(current, actualURL: second, state: state, localPort: 1234)
+        XCTAssertEqual(currentRequest.id, secondID)
+        XCTAssertNil(tracker.latestAllowedRequest)
+        let oldRequest = tracker.startNavigation(old, actualURL: first, state: state, localPort: 1234)
+        XCTAssertEqual(oldRequest.id, 0)
+        XCTAssertEqual(oldRequest.httpMethod, "UNKNOWN")
+        XCTAssertEqual(state.activeNavigationID, secondID)
+        state.navigationFailed(url: first, httpMethod: oldRequest.httpMethod,
+                               navigationID: oldRequest.id, cancelled: false)
+        XCTAssertFalse(state.onlineLoadFailed)
+        XCTAssertNil(state.failedOnlineURL)
+        tracker.remove(old)
+        state.commitNavigation(to: second, localPort: 1234, navigationID: currentRequest.id)
+        tracker.remove(current)
+        XCTAssertEqual(state.activeNavigationID, secondID)
+        XCTAssertTrue(state.isViewingOnline)
+        XCTAssertFalse(state.onlineLoadFailed)
+    }
+
+    func testRedirectClaimsNewerActivePolicyWithoutDependingOnWebViewURL() {
+        let tracker = WebViewRequestTracker()
+        let state = WebViewNavigationState()
+        let navigation = NSObject()
+        let first = URL(string: "http://127.0.0.1:1234/")!
+        let next = URL(string: "https://appleid.apple.com/next")!
+        let firstID = state.beginPendingNavigation()
+        tracker.prepare(url: first, httpMethod: "GET", navigationID: firstID)
+        tracker.startNavigation(navigation, actualURL: first, state: state, localPort: 1234)
+        let nextID = state.beginPendingNavigation()
+        tracker.prepare(url: next, httpMethod: "POST", navigationID: nextID)
+        let redirected = tracker.redirected(navigation, actualURL: nil, activeNavigationID: nextID)
+        XCTAssertEqual(redirected?.id, nextID)
+        XCTAssertEqual(redirected?.url, first)
+        XCTAssertEqual(redirected?.httpMethod, "UNKNOWN")
         XCTAssertNil(tracker.latestAllowedRequest)
     }
 }
