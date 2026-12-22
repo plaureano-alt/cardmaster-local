@@ -53,6 +53,7 @@ final class WebViewRequestTracker {
 
     private(set) var latestAllowedRequest: Request?
     private var requests: [ObjectIdentifier: Tracked] = [:]
+    private var latestStarted: ObjectIdentifier?
 
     func prepare(url: URL, httpMethod: String?, navigationID: UInt64) {
         latestAllowedRequest = Request(id: navigationID, url: url, httpMethod: httpMethod)
@@ -62,7 +63,9 @@ final class WebViewRequestTracker {
     func started(_ navigation: AnyObject, actualURL: URL?, activeNavigationID: UInt64) -> Request? {
         guard let request = latestAllowedRequest,
               request.id != 0, request.id == activeNavigationID else { return nil }
-        requests[ObjectIdentifier(navigation)] = Tracked(navigation: navigation, request: request)
+        let key = ObjectIdentifier(navigation)
+        requests[key] = Tracked(navigation: navigation, request: request)
+        latestStarted = key
         latestAllowedRequest = nil
         return request
     }
@@ -76,7 +79,9 @@ final class WebViewRequestTracker {
         }
         latestAllowedRequest = nil
         let retired = Request(id: 0, url: actualURL, httpMethod: "UNKNOWN")
-        requests[ObjectIdentifier(navigation)] = Tracked(navigation: navigation, request: retired)
+        let key = ObjectIdentifier(navigation)
+        requests[key] = Tracked(navigation: navigation, request: retired)
+        latestStarted = key
         return retired
     }
 
@@ -85,11 +90,14 @@ final class WebViewRequestTracker {
         let key = ObjectIdentifier(navigation)
         guard let tracked = requests[key] else { return nil }
         var id = tracked.request.id
-        if let allowed = latestAllowedRequest, allowed.id > id, allowed.id == activeNavigationID {
+        var url = actualURL ?? tracked.request.url
+        if key == latestStarted, id != 0,
+           let allowed = latestAllowedRequest, allowed.id > id, allowed.id == activeNavigationID {
             id = allowed.id
+            url = allowed.url ?? url
             latestAllowedRequest = nil
         }
-        let request = Request(id: id, url: actualURL ?? tracked.request.url, httpMethod: "UNKNOWN")
+        let request = Request(id: id, url: url, httpMethod: "UNKNOWN")
         requests[key] = Tracked(navigation: navigation, request: request)
         return request
     }
@@ -111,11 +119,13 @@ final class WebViewRequestTracker {
     func remove(_ navigation: AnyObject) {
         let key = ObjectIdentifier(navigation)
         requests.removeValue(forKey: key)
+        if latestStarted == key { latestStarted = nil }
     }
 
     func clear() {
         latestAllowedRequest = nil
         requests.removeAll()
+        latestStarted = nil
     }
 }
 

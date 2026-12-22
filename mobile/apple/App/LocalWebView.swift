@@ -156,7 +156,7 @@ struct LocalWebView: NativeWebView {
 
         func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
             guard let navigation, let request = requests.request(for: navigation) else { return }
-            navState.commitNavigation(to: webView.url, localPort: port, navigationID: request.id)
+            navState.commitNavigation(to: request.url, localPort: port, navigationID: request.id)
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -166,7 +166,7 @@ struct LocalWebView: NativeWebView {
             retryTask?.cancel()
             recovery.state.navigationSucceeded()
             loadFailed.wrappedValue = false
-            navState.commitNavigation(to: webView.url, localPort: port, navigationID: request.id)
+            navState.commitNavigation(to: request.url, localPort: port, navigationID: request.id)
         }
 
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
