@@ -29,6 +29,14 @@ fn is_allowed_app_url(url: &tauri::Url, local_port: u16) -> bool {
     }
 }
 
+fn external_browser_url(url: &tauri::Url, local_port: u16) -> Option<String> {
+    if matches!(url.scheme(), "http" | "https") && !is_allowed_app_url(url, local_port) {
+        Some(url.to_string())
+    } else {
+        None
+    }
+}
+
 fn read_localhost_only(path: &Path) -> io::Result<bool> {
     match std::fs::read(path) {
         Ok(data) => {
@@ -636,8 +644,25 @@ fn main() {
                         .lock()
                         .ok()
                         .and_then(|state| state.addr.map(|addr| addr.port()));
-                    port.map(|port| is_allowed_app_url(url, port))
-                        .unwrap_or(false)
+                    let Some(port) = port else {
+                        return false;
+                    };
+                    if is_allowed_app_url(url, port) {
+                        return true;
+                    }
+                    if let Some(target) = external_browser_url(url, port) {
+                        thread::spawn(move || {
+                            #[cfg(target_os = "macos")]
+                            let _ = Command::new("open").arg(&target).status();
+                            #[cfg(target_os = "linux")]
+                            let _ = Command::new("xdg-open").arg(&target).status();
+                            #[cfg(target_os = "windows")]
+                            let _ = Command::new("cmd")
+                                .args(["/C", "start", "", &target])
+                                .status();
+                        });
+                    }
+                    false
                 })
                 .build()?;
             Ok(())
@@ -690,6 +715,35 @@ mod tests {
         ] {
             assert_eq!(
                 super::is_allowed_app_url(&raw.parse().unwrap(), 8765),
+                expected,
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn external_browser_receives_only_unapproved_web_urls() {
+        for (raw, expected) in [
+            (
+                "https://plaureano.com/cardmaster/en/",
+                Some("https://plaureano.com/cardmaster/en/"),
+            ),
+            (
+                "http://cardmaster.plaureano.com/",
+                Some("http://cardmaster.plaureano.com/"),
+            ),
+            (
+                "https://cardmaster.plaureano.com.evil.example/",
+                Some("https://cardmaster.plaureano.com.evil.example/"),
+            ),
+            ("http://127.0.0.1:8765/", None),
+            ("https://cardmaster.plaureano.com/?client=app", None),
+            ("https://appleid.apple.com/auth/authorize", None),
+            ("about:blank", None),
+            ("javascript:alert(1)", None),
+        ] {
+            assert_eq!(
+                super::external_browser_url(&raw.parse().unwrap(), 8765).as_deref(),
                 expected,
                 "{raw}"
             );
