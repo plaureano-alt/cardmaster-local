@@ -310,3 +310,66 @@ func TestAppleHealthRejectsReplacementListener(t *testing.T) {
 		})
 	}
 }
+
+type stubUpstreamTransport struct {
+	fetchFn func(rawURL string, maxBytes int64) ([]byte, error)
+	boardFn func(wsURL, game string) ([]byte, error)
+}
+
+func (s stubUpstreamTransport) Fetch(rawURL string, maxBytes int64) ([]byte, error) {
+	return s.fetchFn(rawURL, maxBytes)
+}
+
+func (s stubUpstreamTransport) FetchLeaderboard(wsURL, game string) ([]byte, error) {
+	return s.boardFn(wsURL, game)
+}
+
+func TestAppleStartWithTransportUsesNativeUpstream(t *testing.T) {
+	useFreePreferredPorts(t)
+	fetchSeen := make(chan string, 8)
+	boardSeen := make(chan string, 8)
+	port, err := StartWithTransport(t.TempDir(), true, stubUpstreamTransport{
+		fetchFn: func(rawURL string, maxBytes int64) ([]byte, error) {
+			fetchSeen <- rawURL
+			return []byte(`{"clippings":[]}`), nil
+		},
+		boardFn: func(wsURL, game string) ([]byte, error) {
+			boardSeen <- game
+			return []byte(fmt.Sprintf(`{"v":0,"t":"leaderboard","game":%q,"rows":[{"rank":1,"key":"native","rating":1950}],"me":"hidden"}`, game)), nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = Stop() })
+	if port <= 0 {
+		t.Fatalf("port = %d", port)
+	}
+
+	gotBoards := map[string]bool{}
+	deadline := time.After(3 * time.Second)
+	for len(gotBoards) < 3 {
+		select {
+		case g := <-boardSeen:
+			gotBoards[g] = true
+		case <-deadline:
+			t.Fatalf("timed out waiting for leaderboard calls, got %v", gotBoards)
+		}
+	}
+	resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/api/home?lang=en", port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("home status = %d", resp.StatusCode)
+	}
+	select {
+	case u := <-fetchSeen:
+		if !strings.HasPrefix(u, "https://cardmaster.plaureano.com/api/home?lang=") {
+			t.Fatalf("unexpected upstream fetch URL %q", u)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("expected native Fetch to be invoked")
+	}
+}

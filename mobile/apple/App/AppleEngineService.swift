@@ -7,8 +7,21 @@ import UIKit
 import AppKit
 #endif
 
+private final class NativeUpstreamTransportAdapter: NSObject, ApplebindUpstreamTransportProtocol {
+    private let transport = AppleUpstreamTransport()
+
+    func fetch(_ rawURL: String?, maxBytes: Int64) throws -> Data {
+        try transport.fetch(rawURL: rawURL ?? "", maxBytes: maxBytes)
+    }
+
+    func fetchLeaderboard(_ wsURL: String?, game: String?) throws -> Data {
+        try transport.fetchLeaderboard(wsURL: wsURL ?? "", game: game ?? "")
+    }
+}
+
 private final class BindBackend: AppleEngineBackend {
     let cacheDirectory: String
+    private let transport = NativeUpstreamTransportAdapter()
 
     init(cacheDirectory: String) { self.cacheDirectory = cacheDirectory }
     func currentPort() -> Int { Int(ApplebindPort()) }
@@ -18,7 +31,7 @@ private final class BindBackend: AppleEngineBackend {
     func start(localhostOnly: Bool) throws -> Int {
         var port: Int = 0
         var error: NSError?
-        guard ApplebindStart(cacheDirectory, localhostOnly, &port, &error) else {
+        guard ApplebindStartWithTransport(cacheDirectory, localhostOnly, transport, &port, &error) else {
             throw error ?? NSError(domain: "CardMasterLocal", code: 2, userInfo: [NSLocalizedDescriptionKey: "The server could not start."])
         }
         return port

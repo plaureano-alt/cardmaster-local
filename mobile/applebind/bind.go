@@ -13,7 +13,13 @@ import (
 	"time"
 
 	"cardmaster-local/localengine"
+	"cardmaster-local/server/protocol"
 )
+
+type UpstreamTransport interface {
+	Fetch(rawURL string, maxBytes int64) ([]byte, error)
+	FetchLeaderboard(wsURL, game string) ([]byte, error)
+}
 
 var (
 	mu             sync.Mutex
@@ -25,10 +31,63 @@ var (
 )
 
 func Start(cacheDir string, localhostOnly bool) (int, error) {
+	return StartWithTransport(cacheDir, localhostOnly, nil)
+}
+
+func StartWithTransport(cacheDir string, localhostOnly bool, transport UpstreamTransport) (int, error) {
 	mu.Lock()
 	defer mu.Unlock()
 	if server != nil {
 		return 0, errors.New("server already started")
+	}
+	var fetchHook func(context.Context, string, int64) ([]byte, error)
+	var boardHook func(context.Context, string, string) (protocol.Leaderboard, error)
+	if transport != nil {
+		fetchHook = func(ctx context.Context, rawURL string, limit int64) ([]byte, error) {
+			type fetchRes struct {
+				data []byte
+				err  error
+			}
+			ch := make(chan fetchRes, 1)
+			go func() {
+				d, err := transport.Fetch(rawURL, limit)
+				ch <- fetchRes{d, err}
+			}()
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case res := <-ch:
+				return res.data, res.err
+			}
+		}
+		boardHook = func(ctx context.Context, rawURL, game string) (protocol.Leaderboard, error) {
+			type boardRes struct {
+				raw []byte
+				err error
+			}
+			ch := make(chan boardRes, 1)
+			go func() {
+				raw, err := transport.FetchLeaderboard(rawURL, game)
+				ch <- boardRes{raw, err}
+			}()
+			select {
+			case <-ctx.Done():
+				return protocol.Leaderboard{}, ctx.Err()
+			case res := <-ch:
+				if res.err != nil {
+					return protocol.Leaderboard{}, res.err
+				}
+				var envelope protocol.Envelope
+				if err := json.Unmarshal(res.raw, &envelope); err != nil || envelope.T != protocol.TLeaderboard {
+					return protocol.Leaderboard{}, errors.New("invalid upstream board")
+				}
+				var board protocol.Leaderboard
+				if err := json.Unmarshal(res.raw, &board); err != nil {
+					return protocol.Leaderboard{}, errors.New("invalid upstream board")
+				}
+				return board, nil
+			}
+		}
 	}
 	for i := 0; i <= len(preferredPorts); i++ {
 		port := 0
@@ -41,6 +100,8 @@ func Start(cacheDir string, localhostOnly bool) (int, error) {
 			DisablePortFallback: true,
 			CacheDir:            cacheDir,
 			LocalhostOnly:       localhostOnly,
+			UpstreamFetch:       fetchHook,
+			UpstreamBoard:       boardHook,
 		})
 		if err == nil {
 			server = s

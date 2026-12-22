@@ -23,6 +23,7 @@ import (
 	web "cardmaster-local"
 	"cardmaster-local/server/hub"
 	"cardmaster-local/server/live"
+	"cardmaster-local/server/protocol"
 	"cardmaster-local/server/ws"
 )
 
@@ -33,6 +34,8 @@ type Config struct {
 	CacheDir            string
 	UpstreamOrigin      string
 	UpstreamWS          string
+	UpstreamFetch       func(ctx context.Context, rawURL string, limit int64) ([]byte, error)
+	UpstreamBoard       func(ctx context.Context, rawURL, game string) (protocol.Leaderboard, error)
 	LANPollInterval     time.Duration
 	TVAttachGrace       time.Duration
 	LANAddresses        func() ([]string, error)

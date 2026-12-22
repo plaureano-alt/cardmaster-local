@@ -11,7 +11,6 @@ import (
 	"image/jpeg"
 	_ "image/png"
 	"io"
-	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -361,23 +360,18 @@ func (s *Server) fetch(path string, limit int64) ([]byte, error) {
 }
 
 func (s *Server) fetchWithContext(ctx context.Context, path string, limit int64) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(s.cfg.UpstreamOrigin, "/")+path, nil)
-	if err != nil {
-		return nil, err
+	target := strings.TrimRight(s.cfg.UpstreamOrigin, "/") + path
+	if s.cfg.UpstreamFetch != nil {
+		data, err := s.cfg.UpstreamFetch(ctx, target, limit)
+		if err != nil {
+			return nil, err
+		}
+		if int64(len(data)) > limit {
+			return nil, fmt.Errorf("upstream content unavailable")
+		}
+		return data, nil
 	}
-	resp, err := (&http.Client{Timeout: 3 * time.Second}).Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("upstream status %d", resp.StatusCode)
-	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
-	if err != nil || int64(len(data)) > limit {
-		return nil, fmt.Errorf("upstream content unavailable")
-	}
-	return data, nil
+	return defaultUpstreamFetch(ctx, target, limit)
 }
 
 func (s *Server) rewriteImages(value any, found map[string]string, assets map[string][]byte, prior map[string]string) any {
