@@ -1,3 +1,6 @@
+import json
+import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -39,6 +42,119 @@ class PolicyTests(unittest.TestCase):
         for required in ("universal-apple-darwin", "aarch64-apple-darwin", "x86_64-apple-darwin",
                          "rustup target add", "lipo -create", "cargo tauri build --target"):
             self.assertIn(required, workflow)
+
+    def test_apple_release_workflow_includes_required_build_and_signing_steps(self):
+        workflow = Path(__file__).with_name("workflows").joinpath("release.yml").read_text()
+        for required in ("apple-store-release:", "mobile/applebind", "go test -race ./...",
+                         "gomobile bind -target=ios,iossimulator,macos", "swift test",
+                         "CardMasterLocal-macOS", "CardMasterLocal-iOS",
+                         "generic/platform=macOS", "generic/platform=iOS",
+                         "CODE_SIGNING_ALLOWED=NO", "codesign --verify --deep --strict",
+                         "notarytool submit", "check-notary-result.py", "stapler staple"):
+            self.assertIn(required, workflow)
+
+    def test_direct_bundle_has_hardened_runtime_and_safe_unsigned_identity(self):
+        root = Path(__file__).resolve().parents[1]
+        config = json.loads((root / "desktop/tauri.conf.json").read_text())
+        macos = config["bundle"]["macOS"]
+        self.assertEqual(macos["minimumSystemVersion"], "10.15")
+        self.assertIs(macos["hardenedRuntime"], True)
+        self.assertIsNone(macos["entitlements"])
+        workflow = (root / ".github/workflows/release.yml").read_text()
+        self.assertIn("secrets.APPLE_SIGNING_IDENTITY || '-'", workflow)
+
+    def test_apple_signing_preflight_rejects_partial_and_unsigned_tags(self):
+        check = Path(__file__).with_name("apple-signing-check.sh")
+        direct = ("APPLE_CERTIFICATE", "APPLE_CERTIFICATE_PASSWORD", "APPLE_SIGNING_IDENTITY",
+                  "APPLE_API_KEY", "APPLE_API_ISSUER", "APPLE_API_KEY_P8")
+        store = ("APPLE_DISTRIBUTION_CERTIFICATE", "APPLE_DISTRIBUTION_CERTIFICATE_PASSWORD",
+                 "APPLE_STORE_MACOS_PROFILE", "APPLE_STORE_IOS_PROFILE")
+        clean = {key: value for key, value in os.environ.items() if key not in direct + store}
+        for mode, names in (("direct", direct), ("store", store)):
+            cases = [((), "refs/heads/main", 0), (names, "refs/tags/v1", 0)]
+            cases += [((name,), "refs/heads/main", 1) for name in names]
+            cases += [(tuple(n for n in names if n != name), "refs/heads/main", 1)
+                      for name in names]
+            for present, ref, expected in cases:
+                with self.subTest(mode=mode, present=present, ref=ref):
+                    env = clean | {name: "synthetic" for name in present} | {"GITHUB_REF": ref}
+                    result = subprocess.run(["bash", str(check), mode], env=env,
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode, expected, result.stderr)
+                    if expected == 0:
+                        self.assertEqual(result.stdout.strip(), f"enabled={'true' if present else 'false'}")
+        result = subprocess.run(["bash", str(check), "direct"],
+                                env=clean | {"GITHUB_REF": "refs/tags/v1"},
+                                capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Tag releases require macOS Developer ID signing & notarization", result.stderr)
+
+    def test_apple_sources_are_scanned_for_markers(self):
+        for name in ("mobile/applebind/bind.go", "mobile/apple/App/App.swift",
+                     "mobile/apple/App/Info.plist", "mobile/apple/Project/project.pbxproj"):
+            with self.subTest(name=name):
+                path = self.root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(MARKER)
+                self.check(False)
+                path.unlink()
+
+    def test_notarization_requires_accepted_status(self):
+        check = Path(__file__).with_name("check-notary-result.py")
+        for content, expected in (('{"status":"Accepted"}', 0),
+                                  ('{"status":"Invalid"}', 1),
+                                  ('{"status":"In Progress"}', 1),
+                                  ('{}', 1), ('not-json', 1)):
+            with self.subTest(content=content):
+                result = subprocess.run([sys.executable, str(check)], input=content,
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, expected, result.stderr)
+
+    def test_local_direct_packaging_uses_profile_and_stops_on_rejection(self):
+        source = Path(__file__).parent
+        scripts = self.root / ".github"
+        scripts.mkdir()
+        for name in ("package-macos-direct.sh", "check-notary-result.py"):
+            shutil.copy(source / name, scripts / name)
+        (self.root / "desktop").mkdir()
+        tools = self.root / "tools"
+        tools.mkdir()
+        stub = tools / "stub"
+        stub.write_text('''#!/bin/bash
+printf '%s\\n' "$(basename "$0") $*" >> "$CALL_LOG"
+if [ "$(basename "$0")" = cargo ] && [ "$2" = build ]; then
+  mkdir -p target/universal-apple-darwin/release/bundle/{macos/Test.app,dmg}
+  touch target/universal-apple-darwin/release/bundle/dmg/Test.dmg
+fi
+if [ "$(basename "$0")" = xcrun ] && [ "$1" = notarytool ]; then
+  printf '{"status":"%s"}\\n' "$NOTARY_STATUS"
+fi
+''')
+        stub.chmod(0o755)
+        for name in ("go", "lipo", "codesign", "cargo", "xcrun"):
+            (tools / name).symlink_to(stub)
+        env = os.environ | {"PATH": str(tools) + os.pathsep + os.environ["PATH"],
+                            "APPLE_SIGNING_IDENTITY": "synthetic identity",
+                            "NOTARY_PROFILE": "synthetic-profile",
+                            "CALL_LOG": str(self.root / "calls"),
+                            "NOTARY_STATUS": "Accepted"}
+        script = scripts / "package-macos-direct.sh"
+        no_profile = {key: value for key, value in env.items() if key != "NOTARY_PROFILE"}
+        result = subprocess.run(["bash", str(script)], env=no_profile, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.root / "calls").exists())
+        result = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = (self.root / "calls").read_text()
+        self.assertIn("codesign --force --sign synthetic identity --options runtime --timestamp", calls)
+        self.assertIn("notarytool submit", calls)
+        self.assertIn("--keychain-profile synthetic-profile", calls)
+        self.assertIn("stapler staple", calls)
+        (self.root / "calls").unlink()
+        result = subprocess.run(["bash", str(script)], env=env | {"NOTARY_STATUS": "Invalid"},
+                                capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("stapler staple", (self.root / "calls").read_text())
 
     def test_android_release_uses_signed_or_debug_artifacts_and_tests_binding(self):
         workflow = Path(__file__).with_name("workflows").joinpath("release.yml").read_text()
