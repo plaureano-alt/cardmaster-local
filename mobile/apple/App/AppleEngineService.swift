@@ -37,6 +37,7 @@ final class AppleEngineService: ObservableObject {
     @Published private(set) var localhostOnly: Bool
     @Published private(set) var busy = false
     @Published private(set) var startFailed = false
+    @Published private(set) var failureDetail: String?
     @Published var confirmRestart = false
     @Published var errorMessage: String?
     private let queue = DispatchQueue(label: "com.plaureano.cardmaster.engine")
@@ -71,26 +72,34 @@ final class AppleEngineService: ObservableObject {
         let mode = localhostOnly
         queue.async {
             do {
-                let newPort = try self.lifecycle.start(localhostOnly: mode)
+                let resumedMode = self.lifecycle.pendingMode ?? mode
+                let newPort = try self.lifecycle.resume(localhostOnly: mode)
                 let instanceID = ApplebindInstanceID()
                 ApplebindRefreshLAN()
                 DispatchQueue.main.async {
+                    self.localhostOnly = resumedMode
+                    self.defaults.set(resumedMode, forKey: "localhostOnly")
                     self.instanceID = instanceID
                     self.port = newPort
                     self.busy = false
                     self.startFailed = false
+                    self.failureDetail = nil
+                    self.errorMessage = nil
                     self.keepAwake()
                     self.completeRecoveries(port: newPort)
                 }
             } catch {
                 let port = Int(ApplebindPort())
+                let switchError = self.lifecycle.switchErrorMessage
+                let message = switchError ?? error.localizedDescription
                 DispatchQueue.main.async {
                     self.port = port
                     self.busy = false
                     self.startFailed = port == 0
+                    self.failureDetail = message
                     self.keepAwake()
-                    if port > 0 && self.recoveryWaiters.isEmpty {
-                        self.errorMessage = error.localizedDescription
+                    if switchError != nil || (port > 0 && self.recoveryWaiters.isEmpty) {
+                        self.errorMessage = message
                     }
                     self.completeRecoveries(port: nil)
                 }
@@ -115,9 +124,11 @@ final class AppleEngineService: ObservableObject {
         desiredMode = nil
         confirmRestart = false
         busy = true
+        // Persist the confirmed intent even if the restart fails or the app quits.
+        defaults.set(mode, forKey: "localhostOnly")
         queue.async {
             do {
-                let newPort = try self.lifecycle.restart(localhostOnly: mode)
+                let newPort = try self.lifecycle.switchMode(localhostOnly: mode)
                 let instanceID = ApplebindInstanceID()
                 DispatchQueue.main.async {
                     self.localhostOnly = mode
@@ -126,19 +137,21 @@ final class AppleEngineService: ObservableObject {
                     self.port = newPort
                     self.busy = false
                     self.startFailed = false
+                    self.failureDetail = nil
+                    self.errorMessage = nil
                     self.keepAwake()
                     self.completeRecoveries(port: newPort)
                 }
             } catch {
                 let port = Int(ApplebindPort())
+                let message = self.lifecycle.switchErrorMessage ?? error.localizedDescription
                 DispatchQueue.main.async {
                     self.port = port
                     self.busy = false
                     self.startFailed = port == 0
+                    self.failureDetail = message
                     self.keepAwake()
-                    if port > 0 && self.recoveryWaiters.isEmpty {
-                        self.errorMessage = error.localizedDescription
-                    }
+                    self.errorMessage = message
                     self.completeRecoveries(port: nil)
                 }
             }

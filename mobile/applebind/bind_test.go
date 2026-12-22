@@ -7,12 +7,20 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"cardmaster-local/localengine"
 )
+
+func TestProductionPreferredPortsInOrder(t *testing.T) {
+	want := []int{8765, 8766, 8767, 8768}
+	if !reflect.DeepEqual(preferredPorts, want) {
+		t.Fatalf("preferredPorts = %v, want %v", preferredPorts, want)
+	}
+}
 
 func useFreePreferredPorts(t *testing.T) []int {
 	t.Helper()

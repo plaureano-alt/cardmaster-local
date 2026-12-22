@@ -6,10 +6,14 @@ private final class FakeEngine: AppleEngineBackend {
     var health: AppleHealthStatus = .healthy
     var events: [String] = []
     var stopFails = false
+    var startFailure: Error?
+    var returnZero = false
     func currentPort() -> Int { port }
     func healthStatus() -> AppleHealthStatus { health }
     func start(localhostOnly: Bool) throws -> Int {
         events.append("start:\(localhostOnly)")
+        if let startFailure { throw startFailure }
+        if returnZero { return 0 }
         port = 5000
         return port
     }
@@ -56,6 +60,43 @@ final class AppleEngineLifecycleTests: XCTestCase {
         let lifecycle = AppleEngineLifecycle(backend: backend)
         XCTAssertEqual(try lifecycle.restart(localhostOnly: false), 5000)
         XCTAssertEqual(backend.events, ["stop", "start:false"])
+    }
+
+    func testFailedModeSwitchPreservesRequestedModeAndExplainsFailureOnRetry() throws {
+        for zeroPort in [false, true] {
+            let backend = FakeEngine()
+            let lifecycle = AppleEngineLifecycle(backend: backend)
+            if zeroPort {
+                backend.returnZero = true
+            } else {
+                backend.startFailure = NSError(domain: "test", code: 2, userInfo: [
+                    NSLocalizedDescriptionKey: "Synthetic switch failure"
+                ])
+            }
+            XCTAssertThrowsError(try lifecycle.switchMode(localhostOnly: true))
+            XCTAssertEqual(backend.port, 0)
+            XCTAssertEqual(lifecycle.pendingMode, true)
+            XCTAssertTrue(lifecycle.switchErrorMessage?.contains("switch") == true)
+            XCTAssertTrue(lifecycle.switchErrorMessage?.contains(zeroPort ? "valid port" : "Synthetic switch failure") == true)
+            backend.startFailure = nil
+            backend.returnZero = false
+            XCTAssertEqual(try lifecycle.resume(localhostOnly: false), 5000)
+            XCTAssertEqual(backend.events, ["stop", "start:true", "stop", "start:true"])
+            XCTAssertNil(lifecycle.pendingMode)
+            XCTAssertNil(lifecycle.switchErrorMessage)
+        }
+    }
+
+    func testFailedStopRetriesModeSwitchRatherThanReusingOldServer() throws {
+        let backend = FakeEngine()
+        let lifecycle = AppleEngineLifecycle(backend: backend)
+        backend.stopFails = true
+        XCTAssertThrowsError(try lifecycle.switchMode(localhostOnly: true))
+        XCTAssertEqual(backend.port, 4000)
+        XCTAssertNotNil(lifecycle.switchErrorMessage)
+        backend.stopFails = false
+        XCTAssertEqual(try lifecycle.resume(localhostOnly: false), 5000)
+        XCTAssertEqual(backend.events, ["stop", "stop", "start:true"])
     }
 
     func testFailedStopDoesNotStartReplacement() {
@@ -173,6 +214,41 @@ final class AppleEngineLifecycleTests: XCTestCase {
         XCTAssertTrue(recovery.isPending)
         XCTAssertEqual(recovery.engineReady(port: 4000)?.absoluteString, "http://127.0.0.1:4000/")
         XCTAssertTrue(recovery.shouldRetryAfterFailure(url: local, localPort: 4000, cancelled: false))
+    }
+
+    func testRepeatedEngineReplacementsExhaustWindowRecoveryBudget() throws {
+        let backend = FakeEngine()
+        let lifecycle = AppleEngineLifecycle(backend: backend)
+        var recovery = AppleWebContentRecovery()
+        for _ in 0..<2 {
+            XCTAssertTrue(recovery.shouldRetryAfterWebContentTermination())
+            backend.health = .dead
+            recovery.request()
+            let port = try lifecycle.start(localhostOnly: true)
+            XCTAssertEqual(recovery.engineReady(port: port)?.port, 5000)
+        }
+        XCTAssertFalse(recovery.shouldRetryAfterWebContentTermination())
+        XCTAssertTrue(recovery.loadFailed)
+        recovery.manualRetry()
+        XCTAssertTrue(recovery.shouldRetryAfterWebContentTermination())
+    }
+
+    func testNavigationFailuresAcrossEngineReplacementsExhaustSameBudget() throws {
+        let backend = FakeEngine()
+        let lifecycle = AppleEngineLifecycle(backend: backend)
+        var recovery = AppleWebContentRecovery()
+        var port = 4000
+        for _ in 0..<2 {
+            let url = AppleUrlRouter.startURL(port: port)
+            XCTAssertTrue(recovery.shouldRetryAfterFailure(url: url, localPort: port, cancelled: false))
+            backend.health = .dead
+            recovery.request()
+            port = try lifecycle.start(localhostOnly: true)
+            XCTAssertEqual(recovery.engineReady(port: port)?.port, port)
+        }
+        XCTAssertFalse(recovery.shouldRetryAfterFailure(
+            url: AppleUrlRouter.startURL(port: port), localPort: port, cancelled: false))
+        XCTAssertTrue(recovery.loadFailed)
     }
 
     func testFailedEngineRecoveryOffersRetryAndSuccessClearsFailure() {

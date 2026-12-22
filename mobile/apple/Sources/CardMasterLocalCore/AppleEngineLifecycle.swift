@@ -14,6 +14,8 @@ public protocol AppleEngineBackend: AnyObject {
 public final class AppleEngineLifecycle {
     private let backend: AppleEngineBackend
     private let lock = NSRecursiveLock()
+    public private(set) var pendingMode: Bool?
+    public private(set) var switchErrorMessage: String?
 
     public init(backend: AppleEngineBackend) {
         self.backend = backend
@@ -41,6 +43,34 @@ public final class AppleEngineLifecycle {
         defer { lock.unlock() }
         try backend.stop()
         return try validatedStart(localhostOnly: localhostOnly)
+    }
+
+    public func switchMode(localhostOnly: Bool) throws -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        pendingMode = localhostOnly
+        return try retryPendingSwitch()
+    }
+
+    public func resume(localhostOnly: Bool) throws -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        if pendingMode != nil { return try retryPendingSwitch() }
+        return try start(localhostOnly: localhostOnly)
+    }
+
+    private func retryPendingSwitch() throws -> Int {
+        guard let mode = pendingMode else { preconditionFailure("No pending mode switch") }
+        do {
+            let port = try restart(localhostOnly: mode)
+            pendingMode = nil
+            switchErrorMessage = nil
+            return port
+        } catch {
+            let requested = mode ? "localhost-only" : "LAN-enabled"
+            switchErrorMessage = "The switch to \(requested) mode failed: \(error.localizedDescription)"
+            throw error
+        }
     }
 
     private func validatedStart(localhostOnly: Bool) throws -> Int {
@@ -95,7 +125,15 @@ public struct AppleWebContentRecovery {
               url.scheme?.lowercased() == "http",
               url.host == "127.0.0.1", url.port == localPort,
               url.user == nil, url.password == nil else { return false }
-        guard retries < 2 else {
+        return consumeRetry()
+    }
+
+    public mutating func shouldRetryAfterWebContentTermination() -> Bool {
+        consumeRetry()
+    }
+
+    private mutating func consumeRetry() -> Bool {
+        guard !loadFailed, retries < 2 else {
             recoveryFailed()
             return false
         }
