@@ -7,6 +7,7 @@
   "app": { "windows": [], "security": { "capabilities": [] } },
   "bundle": {
     "active": true,
+    "category": "CardGame",
     "targets": "all",
     "externalBin": ["binaries/locald"],
     "resources": {
