@@ -22,7 +22,12 @@ check_signature() {
 check_signature
 macho="$target"
 if [[ "$target" == *.app && -d "$target" ]]; then
-  if ! executable="$(plutil -extract CFBundleExecutable raw -o - "$target/Contents/Info.plist" 2>/dev/null)"; then
+  if command -v plutil >/dev/null 2>&1; then
+    executable="$(plutil -extract CFBundleExecutable raw -o - "$target/Contents/Info.plist" 2>/dev/null || true)"
+  else
+    executable="$(python3 -c 'import plistlib, sys; v = plistlib.load(open(sys.argv[1], "rb")).get("CFBundleExecutable"); sys.exit(1) if not isinstance(v, str) else print(v)' "$target/Contents/Info.plist" 2>/dev/null || true)"
+  fi
+  if [ -z "$executable" ]; then
     echo "Could not identify app executable: $target" >&2
     exit 1
   fi
