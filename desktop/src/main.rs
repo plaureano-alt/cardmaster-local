@@ -932,12 +932,19 @@ mod tests {
                         break;
                     }
                 }
-                write!(
-                    stream,
+                let response = format!(
                     "HTTP/1.0 {code} Status\r\nContent-Length: {}\r\n\r\n{body}",
                     body.len()
-                )
-                .unwrap();
+                );
+                if let Err(err) = stream.write_all(response.as_bytes()) {
+                    assert!(
+                        matches!(
+                            err.kind(),
+                            std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                        ),
+                        "unexpected write error: {err}"
+                    );
+                }
             });
             assert_eq!(super::query_active_rooms(addr), expected);
             server.join().unwrap();
