@@ -462,7 +462,7 @@ export function mountShell(ctx) {
         const path = game === 'api' ? 'api/' : `manuals/${game}/`;
         return `<a class="home-manual ${game}" href="${base}${path}"><span>${icons[i]}</span><strong>${labels[i]}</strong></a>`;
       }).join('')}</div>`);
-      return `<div class="home-bulletin">${profile}${menu}${press}${meet}${manuals}</div>`;
+      return `<div class="home-bulletin">${profile}${menu}${isLocalMode() ? manuals + press + meet : press + meet + manuals}</div>`;
     },
     host() {
       void online.loadExtras();

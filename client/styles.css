@@ -342,6 +342,7 @@ body:has(main[data-screen="home"]) { background-color: var(--home-bg); }
 main[data-screen="home"] { max-width: 680px; background: radial-gradient(ellipse 680px 340px at 50% 0%, var(--home-glow-pine), transparent 70%), radial-gradient(ellipse 420px 200px at 50% 70px, var(--home-glow-brass), transparent 70%); }
 .home-bulletin { display: grid; gap: 20px; padding: 0; width: 100%; }
 main[data-screen="home"] .home-bulletin > .panel { border-radius: 18px; min-width: 0; animation: none; }
+.home-bulletin .panel:has(.home-clips:empty) { display: none; }
 body.light main[data-screen="home"] .home-bulletin > .panel { background: var(--home-paper); }
 .home-heading { margin: 0 0 12px; text-align: center; font: 600 calc(19px * var(--ts)) Georgia, serif; color: var(--ink); }
 .home-profile-hero { display: flex; align-items: center; justify-content: center; gap: 14px; margin-bottom: 14px; font: 700 calc(22px * var(--ts)) Georgia, serif; }
@@ -4074,13 +4075,26 @@ body.playing :is(button, [role="button"], .card) { touch-action: manipulation; }
   main[data-screen="room"] .setup-share-controls:has(.invite-qr) > .invite-qr { grid-column: 1; grid-row: 1 / 6; }
   main[data-screen="room"] .setup-share-controls :is(p, label) { font-size: var(--xs); }
 }
+@media (min-width: 640px) {
+  main[data-screen="home"]:not([hidden]):has([data-act="play-online"]) { max-width: min(980px, 100%); }
+  .home-bulletin:has([data-act="play-online"]) {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    align-items: stretch;
+    align-content: start;
+  }
+  .home-bulletin:has([data-act="play-online"]) > .panel:has(.home-manuals) {
+    display: grid;
+    align-content: start;
+  }
+  .home-bulletin:has([data-act="play-online"]) > .panel:has(.home-clips) { grid-column: 1 / -1; }
+  .home-bulletin:has([data-act="play-online"]) .home-manuals { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+}
 @media (min-width: 640px) and (max-height: 500px) and (orientation: landscape) {
   main[data-screen="home"]:not([hidden]):has([data-act="play-online"]),
   main[data-screen="room"]:not([hidden]) { max-width: 100%; }
-  .home-bulletin:has([data-act="play-online"]), main[data-screen="room"] > .panel {
+  main[data-screen="room"] > .panel {
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   }
-  .home-bulletin > .panel:has([data-act="play-online"]) { grid-row: span 2; align-content: center; }
   main[data-screen="room"] .panel > .lobby-actions { grid-column: 2; grid-row: 5; }
   main[data-screen="room"] .setup-header [data-row="name"] { flex-basis: 130px; }
 }

@@ -20,6 +20,7 @@ struct CardMasterLocalApp: App {
                 #endif
         }
         #if os(macOS)
+        .defaultSize(width: 1120, height: 780)
         .commands {
             CommandMenu("Network") {
                 Toggle("Localhost-Only Mode (Disable LAN)", isOn: Binding(
