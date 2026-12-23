@@ -1,6 +1,7 @@
 package localengine
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -1506,5 +1508,52 @@ func TestRetiredRoomDoesNotArmDetach(t *testing.T) {
 	}
 	if state := room.SeatState(0); state != "connected" {
 		t.Fatalf("retired room detached and armed grace: %q", state)
+	}
+}
+
+func TestAssetServeAvoidsSendfileAndTransfersFullBytes(t *testing.T) {
+	var rs io.ReadSeeker = assetReadSeeker{}
+	if _, ok := rs.(syscall.Conn); ok {
+		t.Fatal("assetReadSeeker must not implement syscall.Conn so net/http cannot call sendfile(2)")
+	}
+	if _, ok := rs.(io.WriterTo); ok {
+		t.Fatal("assetReadSeeker must not implement io.WriterTo")
+	}
+
+	dir := t.TempDir()
+	assetDir := filepath.Join(dir, "assets")
+	if err := os.MkdirAll(assetDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	name := strings.Repeat("a", 64) + ".jpg"
+	payload := bytes.Repeat([]byte("JPEGDATA"), 1024) // 8192 bytes (> 512-byte sniff prefix)
+	if err := os.WriteFile(filepath.Join(assetDir, name), payload, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	s := startTestServer(t, Config{CacheDir: dir, LocalhostOnly: true})
+	resp, err := http.Get(urlFor(s, "/magazine-asset/"+name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil || resp.StatusCode != http.StatusOK || !bytes.Equal(body, payload) {
+		t.Fatalf("full GET status=%d len=%d want=%d err=%v", resp.StatusCode, len(body), len(payload), err)
+	}
+
+	req, err := http.NewRequest(http.MethodGet, urlFor(s, "/magazine-asset/"+name), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Range", "bytes=0-600")
+	ranged, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ranged.Body.Close()
+	part, err := io.ReadAll(ranged.Body)
+	if err != nil || ranged.StatusCode != http.StatusPartialContent || !bytes.Equal(part, payload[:601]) {
+		t.Fatalf("ranged GET status=%d len=%d want=601 err=%v", ranged.StatusCode, len(part), err)
 	}
 }

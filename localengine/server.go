@@ -512,6 +512,16 @@ func (s *Server) home(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, home)
 }
 
+type assetReadSeeker struct {
+	r *os.File
+}
+
+func (a assetReadSeeker) Read(p []byte) (int, error) { return a.r.Read(p) }
+
+func (a assetReadSeeker) Seek(offset int64, whence int) (int64, error) {
+	return a.r.Seek(offset, whence)
+}
+
 func (s *Server) asset(w http.ResponseWriter, r *http.Request) {
 	name := filepath.Base(r.URL.Path)
 	if r.URL.Path != "/magazine-asset/"+name || !validAssetName(name) {
@@ -537,7 +547,9 @@ func (s *Server) asset(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	http.ServeContent(w, r, name, after.ModTime(), f)
+	// Wrap f so net/http never switches to Darwin sendfile(2), which fails after
+	// the 512-byte sniff prefix inside the macOS App Sandbox.
+	http.ServeContent(w, r, name, after.ModTime(), assetReadSeeker{r: f})
 }
 
 func portString(port int) string { return strconv.Itoa(port) }
