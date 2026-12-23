@@ -462,9 +462,7 @@ export function mountShell(ctx) {
         const path = game === 'api' ? 'api/' : `manuals/${game}/`;
         return `<a class="home-manual ${game}" href="${base}${path}"><span>${icons[i]}</span><strong>${labels[i]}</strong></a>`;
       }).join('')}</div>`);
-      const localRanks = isLocalMode() ? panel(`<div class="home-ranks">${games.map((game, i) =>
-        `<button class="home-rank ${game}" type="button" data-act="top10" data-game="${game}"><b>${labels[i]} ${icons[i]}</b><span>${esc(C.T('lob.top_10'))}</span></button>`).join('')}</div>`) : '';
-      return `<div class="home-bulletin">${profile}${menu}${localRanks}${press}${meet}${manuals}</div>`;
+      return `<div class="home-bulletin">${profile}${menu}${press}${meet}${manuals}</div>`;
     },
     host() {
       void online.loadExtras();
@@ -479,7 +477,7 @@ export function mountShell(ctx) {
           `<button class="tile game-tile" type="button" data-act="pick" data-game="${esc(g.id)}"${disabled ? ' disabled' : ''}>` +
           gameGlyph(g.id) +
           `<span><span class="name">${esc(g.name)}</span>${stageBadge(g.stage)}${meta}</span></button>` +
-          (access.top10 ? `<button class="btn ghost top10-btn" type="button" data-act="top10" data-game="${esc(g.id)}"${disabled ? ' disabled' : ''}>${esc(C.T('lob.top_10'))}</button>` : '') +
+          (access.top10 && !isLocalMode() ? `<button class="btn ghost top10-btn" type="button" data-act="top10" data-game="${esc(g.id)}"${disabled ? ' disabled' : ''}>${esc(C.T('lob.top_10'))}</button>` : '') +
           online.renderHostButton(g.id) +
           `</div>`
         );
@@ -1678,7 +1676,7 @@ export function mountShell(ctx) {
    * @param {string} game
    */
   function openLeaderboard(game) {
-    if (!gameAccess(accountState).top10 || !canCreateGame(accountState, game)) return;
+    if (isLocalMode() || !gameAccess(accountState).top10 || !canCreateGame(accountState, game)) return;
     S.leaderboard.origin = S.screen === 'leaderboard' ? S.leaderboard.origin : S.screen === 'home' ? 'home' : 'host';
     S.leaderboard.game = game;
     S.leaderboard.pending = true;

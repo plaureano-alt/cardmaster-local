@@ -11,7 +11,7 @@
 
 import { I18n, ProtocolClient, SettingsStore, detectLocale, assetVersionFromDoc, gitShaFromDoc } from './core.mjs';
 import { mountShell } from './shell.mjs';
-import { PROTOCOL_MAJOR, PROTOCOL_MINOR } from './version.mjs';
+import { APP_VERSION } from './version.mjs';
 
 /**
  * @param {{localStorage?: Storage}} [env]
@@ -33,7 +33,7 @@ export async function boot(env = globalThis) {
 
   const doc = env.document;
   doc.getElementById('protocol-version').textContent =
-    `${PROTOCOL_MAJOR}.${PROTOCOL_MINOR}${sha ? ` (${sha})` : ''}`;
+    `${APP_VERSION}${sha ? ` (${sha})` : ''}`;
   const client = new ProtocolClient({
     WebSocket: env.WebSocket,
     // #75: WebKit rejects Window methods called on any other receiver — pass
