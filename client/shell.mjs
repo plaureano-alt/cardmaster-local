@@ -2209,6 +2209,7 @@ export function mountShell(ctx) {
     nickForWire,
     unmount: () => {
       disposed = true; homeEpoch++; clearHomeRetry(); cancelTVCreate();
+      online.dispose();
       stopViewport?.();
       C.doc.defaultView?.removeEventListener?.('scroll', measureAppbar);
       if (compactQuery?.removeEventListener) compactQuery.removeEventListener('change', compactChanged);

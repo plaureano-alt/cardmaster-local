@@ -72,6 +72,7 @@ export function createShellOnlineController() {
     extraGame: () => undefined,
     fitExtra: () => {}, // Live tables use the shared shell coordinator.
     setArchiveOwner: () => {},
+    dispose: () => {},
     prepareAuth: () => {},
     renderAuth: () => {},
     syncAuthModal: () => {},
