@@ -343,11 +343,34 @@ export function mountShell(ctx) {
     syncCompactTable, openSettings, authClient: features.authClient, personaStore, fetchHome,
     clearHome: () => { homeData = null; } });
   const screens = SCREENS.concat(online.additionalScreens());
-  let homeData = null, homeEpoch = 0, homeStatus = 'idle', homeRetryTimer = null, disposed = false, tvEpoch = 0;
+  let homeData = null, homeEpoch = 0, homeStatus = 'idle', homeRetryTimer = null, tableNoticeTimer = null, disposed = false, tvEpoch = 0;
   let tvCreateEpoch = 0, tvCreateAbort = null, tvCreateGame = null;
+  const TABLE_NOTICE_MS = 4000;
   function clearHomeRetry() {
     if (homeRetryTimer !== null) (C.doc.defaultView?.clearTimeout || clearTimeout)(homeRetryTimer);
     homeRetryTimer = null;
+  }
+  function clearTableNoticeTimer() {
+    if (tableNoticeTimer !== null) (C.doc.defaultView?.clearTimeout || clearTimeout)(tableNoticeTimer);
+    tableNoticeTimer = null;
+  }
+  function clearTableNotice() {
+    clearTableNoticeTimer();
+    if (!S.notice) return;
+    S.notice = '';
+    render();
+  }
+  function scheduleTableNoticeClear() {
+    clearTableNoticeTimer();
+    if (S.screen !== 'playing' || !S.notice) return;
+    tableNoticeTimer = (C.doc.defaultView?.setTimeout || setTimeout)(() => {
+      tableNoticeTimer = null;
+      if (S.screen === 'playing' && S.notice) {
+        S.notice = '';
+        render();
+      }
+    }, TABLE_NOTICE_MS);
+    tableNoticeTimer?.unref?.();
   }
   function isLocalMode() { return Boolean(features.localOnly || homeData?.local_mode); }
   function isTVMode() { return isLocalMode() && new URL(loc.href).searchParams.get('tv') === '1'; }
@@ -953,6 +976,7 @@ export function mountShell(ctx) {
       tableNotice = C.doc.createElement('aside');
       tableNotice.id = 'table-notice';
       tableNotice.setAttribute('role', 'alert');
+      tableNotice.setAttribute('data-act', 'dismiss-table-notice');
       C.doc.body.appendChild(tableNotice);
     }
     if (tableNotice) {
@@ -1082,6 +1106,7 @@ export function mountShell(ctx) {
       S.lobbyHelpOpen = false;
       S.botPicker = null;
     }
+    clearTableNoticeTimer();
     S.notice = '';
     if (S.screen === 'browse' && next !== 'browse') {
       S.browsePending = false;
@@ -1103,6 +1128,9 @@ export function mountShell(ctx) {
    * @returns {void}
    */
   function unmountTable() {
+    clearTableNoticeTimer();
+    const existingNotice = C.doc.getElementById('table-notice');
+    if (existingNotice) existingNotice.hidden = true;
     if (S.tableRef) watchViewport(null);
     online.setExtraHeader(false);
     if (!S.tableRef) return;
@@ -1317,6 +1345,9 @@ export function mountShell(ctx) {
     if (online.shareAction(act)) return;
     const set = (key, value) => C.settings.set(key, value);
     switch (act) {
+      case 'dismiss-table-notice':
+        clearTableNotice();
+        break;
       case 'play-online':
         if (isLocalMode() && !isTVMode() && S.screen === 'home') {
           (C.navigate || ((url) => (C.win || C.doc.defaultView)?.location?.assign?.(url)))('https://cardmaster.plaureano.com/?client=app');
@@ -1947,6 +1978,7 @@ export function mountShell(ctx) {
       renderConn();
       return;
     }
+    clearTableNoticeTimer();
     S.notice = errorNotice(msg?.code, C.T);
     if (msg?.why === 'storage_capacity') S.notice = C.T('storage.capacity');
     if (msg?.why === 'bot_driver_failed') {
@@ -1966,6 +1998,7 @@ export function mountShell(ctx) {
       browseTables(stale);
     } else {
       render();
+      if (S.screen === 'playing' && S.notice && msg?.why !== 'bot_driver_failed') scheduleTableNoticeClear();
     }
   }
 
@@ -2177,6 +2210,19 @@ export function mountShell(ctx) {
       go(S.persona ? 'room' : 'persona');
     }
   });
+  for (const type of ['hand_started', 'hand_over', 'hand_ended', 'game_over', 'rematch_prompt']) {
+    C.client.on(type, () => {
+      if (S.screen === 'playing' && S.notice) clearTableNotice();
+    });
+  }
+  for (const type of ['trick_played', 'bid_placed', 'bid_passed', 'auction_curto', 'auction_closed']) {
+    C.client.on(type, (msg) => {
+      if (S.screen === 'playing' && S.notice && tableNoticeTimer !== null && C.client.seat !== null &&
+        [msg?.seat, msg?.owner, msg?.buyer].includes(C.client.seat)) {
+        clearTableNotice();
+      }
+    });
+  }
   C.client.on('error', onError);
 
   online.probeSession();
@@ -2208,7 +2254,7 @@ export function mountShell(ctx) {
     personaStore,
     nickForWire,
     unmount: () => {
-      disposed = true; homeEpoch++; clearHomeRetry(); cancelTVCreate();
+      disposed = true; homeEpoch++; clearHomeRetry(); clearTableNoticeTimer(); cancelTVCreate();
       online.dispose();
       stopViewport?.();
       C.doc.defaultView?.removeEventListener?.('scroll', measureAppbar);

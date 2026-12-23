@@ -416,7 +416,7 @@ body.tv-mode .tv-room-grid .tv-qr { margin: 0 auto; }
   body.tv-mode .tv-room-grid { grid-template-columns: 1fr; }
 }
 .tv-qr { width: min(100%, 190px); }
-#table-notice { position: fixed; z-index: 50; inset: auto var(--s3) var(--s3); padding: var(--s3); background: var(--panel); color: var(--danger); border: 2px solid var(--danger); border-radius: var(--radius); }
+#table-notice { position: fixed; z-index: 50; inset: auto auto max(var(--s3), var(--safe-bottom, 0px)) 50%; transform: translateX(-50%); width: min(440px, calc(100vw - 2 * var(--s3))); padding: var(--s3); background: var(--panel); color: var(--danger); border: 2px solid var(--danger); border-radius: var(--radius); text-align: center; cursor: pointer; box-shadow: var(--shadow); }
 .invite-panel .linkrow { flex-wrap: wrap; }
 .invite-panel .linkrow input { flex: 1 1 180px; }
 main[data-screen="room"] .note { margin-top: 8px; }
