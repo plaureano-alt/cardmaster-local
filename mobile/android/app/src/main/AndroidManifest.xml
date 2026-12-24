@@ -11,6 +11,8 @@
     <uses-feature android:name="android.hardware.wifi" android:required="false" />
 
     <application
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:label="@string/app_name"
         android:banner="@drawable/tv_banner"
         android:enableOnBackInvokedCallback="false"
