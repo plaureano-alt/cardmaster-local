@@ -31,7 +31,7 @@ cd desktop && cargo tauri dev
 Requires Go 1.26+, `gomobile`, JDK 21, and Android SDK/NDK:
 ```sh
 cd mobile/androidbind
-gomobile bind -target=android/arm64,android/amd64 -androidapi 24 -o ../android/app/libs/localengine.aar .
+CGO_LDFLAGS="-Wl,-z,max-page-size=16384" gomobile bind -target=android/arm64,android/amd64 -androidapi 24 -o ../android/app/libs/localengine.aar .
 cd ../android && ./gradlew assembleDebug
 ```
 

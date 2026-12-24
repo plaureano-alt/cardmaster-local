@@ -338,6 +338,7 @@ jobs:
         working-directory: mobile/androidbind
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.3.13750724
+          CGO_LDFLAGS: -Wl,-z,max-page-size=16384
         run: |
           mkdir -p ../android/app/libs
           gomobile bind -target=android/arm64,android/amd64 -androidapi 24 -o ../android/app/libs/localengine.aar .
