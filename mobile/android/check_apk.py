@@ -28,7 +28,7 @@ class ApkContract(unittest.TestCase):
         self.assertIn("leanback-launchable-activity:", self.badging)
         self.assertIn("native-code: 'arm64-v8a' 'x86_64'", self.badging)
         self.assertIn("sdkVersion:'24'", self.badging)
-        self.assertIn("targetSdkVersion:'35'", self.badging)
+        self.assertIn("targetSdkVersion:'36'", self.badging)
 
 
 if __name__ == "__main__":
