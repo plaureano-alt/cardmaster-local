@@ -460,6 +460,15 @@ func (s *Server) startTVRoom(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{"started": true, "code": code})
 }
 
+func isLoopbackRemoteAddr(remoteAddr string) bool {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		host = remoteAddr
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	return ip != nil && ip.IsLoopback()
+}
+
 func writeJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(v)
@@ -498,6 +507,11 @@ func (s *Server) home(w http.ResponseWriter, r *http.Request) {
 	home["local_mode"] = true
 	home["syncing"] = syncing
 	home["lan_urls"] = s.LANURLs()
+	if isLoopbackRemoteAddr(r.RemoteAddr) {
+		if nick := defaultDesktopNick(); nick != "" {
+			home["default_nick"] = nick
+		}
+	}
 	for _, key := range []string{"manuals", "clippings", "meet_players"} {
 		if _, ok := home[key]; !ok {
 			home[key] = []any{}

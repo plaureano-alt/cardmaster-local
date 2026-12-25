@@ -373,6 +373,10 @@ export function mountShell(ctx) {
     tableNoticeTimer?.unref?.();
   }
   function isLocalMode() { return Boolean(features.localOnly || homeData?.local_mode); }
+  function starterPersona() {
+    const nick = typeof homeData?.default_nick === 'string' ? homeData.default_nick.trim() : '';
+    return nick ? personaFor(nick) : randomPersona();
+  }
   function isTVMode() { return isLocalMode() && new URL(loc.href).searchParams.get('tv') === '1'; }
   function renderLocalRoom() {
     const focusedAct = C.doc.activeElement?.dataset?.act;
@@ -598,7 +602,7 @@ export function mountShell(ctx) {
     },
     persona() {
       // S3b prefills from the persisted persona (D4 amended), never re-rolls it.
-      const p = S.persona || personaStore.get() || randomPersona();
+      const p = S.persona || personaStore.get() || starterPersona();
       S.persona = p;
       return panel(
         `<h1 class="title" style="font-size:var(--lg)" data-t="shell.you_are"></h1>` +
@@ -1894,7 +1898,7 @@ export function mountShell(ctx) {
 
   /** @returns {{name: string, color: number, glyph: number}} a fresh, stored persona */
   function personaForWire() {
-    const fresh = randomPersona();
+    const fresh = starterPersona();
     personaStore.set(fresh);
     return fresh;
   }
@@ -2115,7 +2119,7 @@ export function mountShell(ctx) {
   });
   C.client.on('seat_assigned', (msg) => {
     // S3b prefill: the persisted persona (the nick we just sent), not a re-roll.
-    if (!S.persona) S.persona = personaStore.get() || randomPersona();
+    if (!S.persona) S.persona = personaStore.get() || starterPersona();
     if (S.pendingPlayAs && typeof msg.nick === 'string' && msg.nick) {
       S.acceptedPlayAs = msg.nick;
       if (msg.anonymous === true) S.persona = personaStore.set({ ...S.persona, name: msg.nick });
