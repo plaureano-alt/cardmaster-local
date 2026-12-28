@@ -440,9 +440,14 @@ export function mountSuecaTable(ctx) {
   const clearLater = (id) => clock.cancel(id);
 
   const reduced = () => Boolean(C.doc?.body?.classList?.contains('motion-on'));
+  let syncingPrompt = false;
   const messages = createTurnMessages({
     later, clearLater, reduced,
-    changed: () => { syncMessage(); render(); },
+    changed: () => {
+      if (syncingPrompt) return;
+      syncMessage();
+      render();
+    },
   });
   /** Only the viewer or a connected human is ever prompted; bots and unknown actors never. */
   function promptSeat() {
@@ -479,20 +484,21 @@ export function mountSuecaTable(ctx) {
       model.rematchPrompt = null;
       model.interstitialKey = null;
     }
-    messages.turn(promptSeat());
+    // This snapshot's caller renders after both the prompt and score are ready.
+    syncingPrompt = true;
+    try {
+      messages.turn(promptSeat());
+    } finally {
+      syncingPrompt = false;
+    }
     syncMessage();
     motion.sync(model.plays, C.client.lastState?.hand_index);
     // Authoritative totals are already in the model; this only derives visual receipts.
     return receipts.observe(model.cardPoints, model.handIndex, model.finishedTricks);
   };
-  /** One announcement per receipt; one flight per positive receipt (none when reduced). */
-  function showReceipts(list) {
-    for (const receipt of list) {
-      model.scoreNote = receiptAnnouncement(receipt, model.viewer, C.T);
-    }
-    if (!list.length) return;
-    render();
-    if (reduced()) return;
+  /** Start positive receipt flights against the settled DOM (none when reduced). */
+  function flyReceipts(list) {
+    if (!list.length || reduced()) return;
     for (const receipt of list) {
       let flight;
       flight = flyReceipt({ doc: C.doc, host: C.host, later, clearLater,
@@ -521,15 +527,14 @@ export function mountSuecaTable(ctx) {
     if (C.client.open === false) C.host.setAttribute('data-transport-down', '');
     C.returnMarkup = returning.markup(C.T);
     motion.patch(markup(motion.project(model), C));
-    placeChooser(C.host);
     // Real felt box (flex-sized by the page) replaces the first-paint estimate;
     // one corrective repaint at most per render, never a loop.
     const box = measureFelt(C.host);
     if (box && !sameFelt(box)) {
       C.feltBox = box;
       motion.patch(markup(motion.project(model), C));
-      placeChooser(C.host);
     }
+    placeChooser(C.host);
     disableTransportControls(C.host);
     motion.afterRender();
     C.afterRender?.();
@@ -639,7 +644,12 @@ export function mountSuecaTable(ctx) {
   function attach() {
     const off = [returning.attach(render)];
     const on = (type, fn) => off.push(C.client.on(type, fn));
-    const refresh = () => { const list = syncState(); render(); showReceipts(list); };
+    const refresh = () => {
+      const list = syncState();
+      for (const receipt of list) model.scoreNote = receiptAnnouncement(receipt, model.viewer, C.T);
+      render();
+      flyReceipts(list);
+    };
 
     on('reset', () => {
       stopReceipts();

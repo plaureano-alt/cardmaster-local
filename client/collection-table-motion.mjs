@@ -13,6 +13,8 @@ export function collectionTableMotion({ doc, host, game, render, later, clearLat
     }
   };
   let ghost = null;
+  let lastMarkup = null, lastRoot = null;
+  let lastTransportDown;
   let stop = () => {};
   let you = 0;
   let sequence = 0;
@@ -66,6 +68,7 @@ export function collectionTableMotion({ doc, host, game, render, later, clearLat
     render();
   }
   const reset = (plays = {}) => {
+    lastMarkup = lastRoot = null;
     collectingSeat = null;
     queue.reset(toPlays(plays));
     flights?.cancel({ forgetSeen: true });
@@ -108,8 +111,8 @@ export function collectionTableMotion({ doc, host, game, render, later, clearLat
         pulseSeat: game === 'sueca' ? collectingSeat : null };
     },
     patch(html) {
-      const cross = host.querySelector(`.${game}-trick`);
-      if (!ghost && queue.blocked && cross) {
+      const cross = !ghost && queue.blocked && host.querySelector(`.${game}-trick`);
+      if (cross) {
         ghost = cross;
         // Keep the outgoing collection outside the live cross selector.
         // Its WAAPI effect keeps running on these same nodes.
@@ -124,17 +127,30 @@ export function collectionTableMotion({ doc, host, game, render, later, clearLat
         }
         cross.classList.remove(`${game}-trick`);
         cross.setAttribute('data-trick-exit', '');
-        cross.remove();
+        // The old markup no longer describes the live cross. Recreate it even
+        // if the next trick's markup happens to be identical.
+        lastMarkup = null;
       }
-      if (doc.createElement && host.firstChild) {
-        const source = doc.createElement('div');
-        const template = doc.createElement('template');
-        template.innerHTML = html;
-        source.append(template.content);
-        for (const attr of [...host.attributes]) source.setAttribute(attr.name, attr.value);
-        patchTable(host, source);
-      } else host.innerHTML = html;
-      if (ghost) host.querySelector(game === 'sueca' ? '.sueca-stage' : `.${game}-felt`)?.append(ghost);
+      // Transport controls gain disabled attributes after patching. Reconcile
+      // them on reconnect even when the authority sends identical markup.
+      const transportDown = host.hasAttribute?.('data-transport-down');
+      if (html !== lastMarkup || !host.firstChild || host.firstChild !== lastRoot || transportDown !== lastTransportDown) {
+        if (doc.createElement && host.firstChild) {
+          const source = doc.createElement('div');
+          const template = doc.createElement('template');
+          template.innerHTML = html;
+          source.append(template.content);
+          for (const attr of host.attributes) source.setAttribute(attr.name, attr.value);
+          patchTable(host, source, ghost ? new Set([ghost]) : undefined);
+        } else host.innerHTML = html;
+        lastMarkup = html;
+        lastRoot = host.firstChild;
+        lastTransportDown = transportDown;
+      }
+      if (ghost) {
+        const parent = host.querySelector(game === 'sueca' ? '.sueca-stage' : `.${game}-felt`);
+        if (parent && ghost.parentElement !== parent) parent.append(ghost);
+      }
       const live = host.querySelector(`.${game}-trick`);
       if (live) live.style.visibility = queue.blocked ? 'hidden' : '';
     },

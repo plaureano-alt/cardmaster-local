@@ -18,6 +18,7 @@ export function kingLayoutCache() {
   const feltProperties = ['--cw', '--tw', '--th', '--lt-s', '--fh', '--fi-side',
     '--score-tot', '--score-run'];
   return {
+    ownsProperty(name) { return feltProperties.includes(name); },
     clear() { entry = null; },
     save(key, felt) {
       const nodes = selectors.map(s => [...felt.querySelectorAll(s)]);
@@ -25,13 +26,12 @@ export function kingLayoutCache() {
       entry = { key,
         style: feltProperties.map(name => [name, felt.style.getPropertyValue(name),
           felt.style.getPropertyPriority(name)]),
-        nodes: nodes.map(group => group.map(node => ({
-          style: node.getAttribute('style'), wrap: node.classList.contains('king-name-wrap'),
-          off: node.classList.contains('off'), hidden: node.getAttribute('aria-hidden'),
-          tabindex: node.getAttribute('tabindex'),
-          width: node.ownerDocument?.defaultView?.getComputedStyle?.(node).width,
-          direction: node.ownerDocument?.defaultView?.getComputedStyle?.(node).flexDirection,
-        }))) };
+        nodes: nodes.map((group, i) => group.map(node => {
+          const css = i === 7 ? node.ownerDocument?.defaultView?.getComputedStyle?.(node) : null;
+          return { style: node.getAttribute('style'), wrap: node.classList.contains('king-name-wrap'),
+            off: node.classList.contains('off'), hidden: node.getAttribute('aria-hidden'),
+            tabindex: node.getAttribute('tabindex'), width: css?.width, direction: css?.flexDirection };
+        })) };
     },
     restore(key, felt) {
       if (!entry || entry.key !== key) return false;
@@ -40,6 +40,7 @@ export function kingLayoutCache() {
       // it must not invalidate the live cross or the furniture decision.
       if (nodes.some((group, i) => i !== 6 && group.length !== entry.nodes[i].length)) return false;
       entry.style.forEach(([name, value, priority]) => {
+        if (felt.style.getPropertyValue(name) === value && felt.style.getPropertyPriority(name) === priority) return;
         if (value) felt.style.setProperty(name, value, priority);
         else felt.style.removeProperty(name);
       });
@@ -61,6 +62,7 @@ export function kingLayoutCache() {
         if (i >= 3 && i <= 5) {
           node.classList.toggle('off', saved.off);
           for (const [name, value] of [['aria-hidden', saved.hidden], ['tabindex', saved.tabindex]]) {
+            if (node.getAttribute(name) === value) continue;
             if (value === null) node.removeAttribute(name); else node.setAttribute(name, value);
           }
         }
@@ -74,20 +76,23 @@ export function kingLayoutCache() {
 export function fitKingBadgeRows(felt) {
   const win = felt.ownerDocument?.defaultView;
   if (!win?.getComputedStyle) return;
-  for (const row of felt.querySelectorAll('.chip.king-seat .ctags')) {
-    const badges = [...(row.children || [])];
+  const rows = [...felt.querySelectorAll('.chip.king-seat .ctags')].map(row =>
+    ({ row, badges: [...(row.children || [])] }));
+  for (const { badges } of rows) {
     for (const badge of badges) badge.style.removeProperty('font-size');
-    if (!badges.length || !row.clientWidth) continue;
+  }
+  const sizes = [];
+  for (const { row, badges } of rows) {
+    const width = row.clientWidth;
+    if (!badges.length || !width) continue;
     const gap = px(win.getComputedStyle(row).columnGap) * (badges.length - 1);
     // offsetWidth is in layout pixels; bounding rects can be stage-scaled.
     const total = badges.reduce((sum, badge) => sum + badge.offsetWidth, 0);
-    if (total + gap + badges.length / 2 <= row.clientWidth) continue;
-    const scale = Math.max(0, (row.clientWidth - gap - badges.length) / total);
-    badges.forEach(badge => {
-      const size = px(win.getComputedStyle(badge).fontSize);
-      badge.style.setProperty('font-size', `${size * scale}px`);
-    });
+    if (total + gap + badges.length / 2 <= width) continue;
+    const scale = Math.max(0, (width - gap - badges.length) / total);
+    for (const badge of badges) sizes.push([badge, px(win.getComputedStyle(badge).fontSize) * scale]);
   }
+  for (const [badge, size] of sizes) badge.style.setProperty('font-size', `${size}px`);
 }
 
 /** Grow every seat together, leaving room for the tier's cross and side stacks. */

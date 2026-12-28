@@ -841,6 +841,10 @@ export function mountBridgeTable(ctx) {
   initBridgeTableExtras(model, C, rowKey);
   let disposed = false;
   let stageLayout;
+  let settledDock;
+  let speechPlacement;
+  let refitFrame = null;
+  let refitGeneration = 0;
 
   const later = (fn, ms) => C.modeClock.later(() => { if (!disposed) fn(); }, ms);
   const clearLater = (id) => C.modeClock.cancel(id);
@@ -927,6 +931,7 @@ export function mountBridgeTable(ctx) {
     disableTransportControls(C.host);
     fitStage();
     placeDock();
+    syncTipPosition();
     placeSpeech();
     motion.afterRender();
     C.afterRender?.();
@@ -936,7 +941,10 @@ export function mountBridgeTable(ctx) {
   function placeDock() {
     const box = C.host.querySelector?.('.bridge-bidbox, .bridge-bid-cta');
     const ring = C.host.querySelector?.('.bridge-ring');
-    if (!stageLayout || !box || !ring?.getBoundingClientRect) return;
+    if (!stageLayout || !box || !ring?.getBoundingClientRect) {
+      settledDock = undefined;
+      return;
+    }
     const viewport = measurePlayViewport(C.doc, C.host);
     const r = ring.getBoundingClientRect();
     const lane = stageLayout.action;
@@ -944,17 +952,32 @@ export function mountBridgeTable(ctx) {
     const y = Math.max(viewport.top, r.top + lane.y);
     const space = {x, y, w: Math.min(viewport.right, r.left+lane.x+lane.w)-x,
       h: Math.min(viewport.bottom, r.top+lane.y+lane.h)-y};
-    if (space.w <= 0 || space.h <= 0) return;
+    if (space.w <= 0 || space.h <= 0) {
+      settledDock = undefined;
+      return;
+    }
     const style = box.style;
+    const short = stageLayout.short;
+    const opener = box.classList.contains('bridge-bid-cta');
+    const hasIllegal = !opener && Boolean(box.querySelector('.bridge-bidbtn.illegal'));
+    const inputs = [box, x, y, space.w, space.h, short, opener, hasIllegal,
+      viewport.layoutWidth, viewport.layoutHeight, C.host.classList.contains('compact-table')];
+    // A markup patch strips these placement attributes, even when it reuses the node.
+    const attributes = () => [style.cssText, box.getAttribute('class'),
+      box.hasAttribute('data-wide'), box.hasAttribute('data-tight')];
+    const geometry = (rect) => [rect.left, rect.top, rect.width, rect.height, box.scrollWidth, box.scrollHeight];
+    if (settledDock && inputs.every((value, i) => value === settledDock.inputs[i])
+      && attributes().every((value, i) => value === settledDock.attributes[i])
+      && geometry(box.getBoundingClientRect()).every((value, i) => value === settledDock.geometry[i])) return;
+
     style.maxHeight = '';
     style.maxWidth = `${space.w}px`;
-    box.toggleAttribute('data-wide', stageLayout.short);
+    box.toggleAttribute('data-wide', short);
     box.toggleAttribute('data-tight', space.h < 350);
     box.classList.remove('fit-active');
-    const opener = box.classList.contains('bridge-bid-cta');
     const measure = () => (opener ? bidOpenerPlacement : bidPanelPlacement)(space, box.getBoundingClientRect());
     let place = measure();
-    if (place.maxHeight !== null && box.querySelector('.bridge-bidbtn.illegal')) {
+    if (place.maxHeight !== null && hasIllegal) {
       box.classList.add('fit-active');
       place = measure();
     }
@@ -966,8 +989,11 @@ export function mountBridgeTable(ctx) {
     const at = box.getBoundingClientRect();
     const dx = place.left - at.left;
     const dy = place.top - at.top;
-    if (Math.abs(dx) > 0.25) style.left = `${place.left + dx}px`;
-    if (Math.abs(dy) > 0.25) style.top = `${place.top + dy}px`;
+    const correctX = Math.abs(dx) > 0.25;
+    const correctY = Math.abs(dy) > 0.25;
+    if (correctX) style.left = `${place.left + dx}px`;
+    if (correctY) style.top = `${place.top + dy}px`;
+    settledDock = { inputs, attributes: attributes(), geometry: geometry(correctX || correctY ? box.getBoundingClientRect() : at) };
   }
 
   /** Keep each word near its chip and clear of the reserved dock. The pass
@@ -976,7 +1002,6 @@ export function mountBridgeTable(ctx) {
     const felt = C.host.querySelector('.bridge-felt');
     const words = [...C.host.querySelectorAll('.bridge-auction-word')];
     if (!words.length || !felt?.getBoundingClientRect || !C.doc?.defaultView?.getComputedStyle) return;
-    const view = C.doc.defaultView;
     const feltRect = felt.getBoundingClientRect();
     const scrollRect = C.host.querySelector('.bridge-scroll').getBoundingClientRect();
     const visible = measurePlayViewport(C.doc, C.host);
@@ -985,8 +1010,8 @@ export function mountBridgeTable(ctx) {
     const obstacles = [...C.host.querySelectorAll('.bridge-seat, .bridge-stack, .bridge-corner, .bridge-cardbtn, .bridge-play-card, .bridge-dummy, .bridge-calls, .bridge-strip, .bridge-chrome, .bridge-bottom-status, .bridge-bidbox, .bridge-bid-cta')]
       .map((el) => el.getBoundingClientRect()).filter((r) => r.width && r.height);
     const gap = 6;
-    const overlaps = (a, b) => a.left < b.right + 2 && a.right > b.left - 2
-      && a.top < b.bottom + 2 && a.bottom > b.top - 2;
+    const overlaps = (left, top, right, bottom, b) => left < b.right + 2 && right > b.left - 2
+      && top < b.bottom + 2 && bottom > b.top - 2;
     // Reset before measuring: opening/closing the dock must not accumulate offsets.
     for (const word of words) {
       word.style.translate = '';
@@ -998,25 +1023,45 @@ export function mountBridgeTable(ctx) {
       const height = Math.max(word.offsetHeight, ...[...word.children].map((el) => el.offsetHeight));
       return { left: r.left, top: r.top, right: r.left + width, bottom: r.top + height, width, height };
     });
+    const chips = words.map((word) => word.parentElement.getBoundingClientRect());
+    const edges = (r) => [r.left, r.top, r.right, r.bottom];
+    const key = JSON.stringify([edges(bounds), words.map((word, i) => [word.textContent,
+      ...edges(boxes[i]), boxes[i].width, boxes[i].height, ...edges(chips[i])]), obstacles.map(edges)]);
+    const apply = (shifts) => words.forEach((word, i) => {
+      word.style.translate = shifts[i].translate;
+      word.classList.toggle('bridge-auction-word--shifted', shifts[i].shifted);
+    });
+    if (speechPlacement?.key === key) {
+      apply(speechPlacement.shifts);
+      return;
+    }
+
     const placed = [];
     let attempts = 0;
     const fit = (i) => {
       if (i === words.length) return true;
       if (++attempts > 5000) return false;
       const base = boxes[i];
-      const chip = words[i].parentElement.getBoundingClientRect();
+      const chip = chips[i];
       const others = [...obstacles, ...placed];
-      const xs = [base.left, chip.left, chip.right - base.width, (chip.left + chip.right - base.width) / 2,
+      const xs = new Set([base.left, chip.left, chip.right - base.width, (chip.left + chip.right - base.width) / 2,
         chip.left - base.width - gap, chip.right + gap, bounds.left + gap, bounds.right - base.width - gap,
-        ...others.flatMap((r) => [r.left - base.width - gap, r.right + gap])];
-      const ys = [base.top, chip.top - base.height - gap, chip.bottom + gap, bounds.top + gap, bounds.bottom - base.height - gap,
-        ...others.flatMap((r) => [r.top - base.height - gap, r.bottom + gap])];
-      const candidates = xs.flatMap((left) => ys.map((top) => ({ left, top,
-        right: left + base.width, bottom: top + base.height })))
-        .filter((r) => r.left >= bounds.left + 2 && r.right <= bounds.right - 2
-          && r.top >= bounds.top + 2 && r.bottom <= bounds.bottom - 2
-          && !others.some((other) => overlaps(r, other)))
-        .sort((a, b) => Math.hypot(a.left - base.left, a.top - base.top) - Math.hypot(b.left - base.left, b.top - base.top));
+        ...others.flatMap((r) => [r.left - base.width - gap, r.right + gap])]);
+      const ys = new Set([base.top, chip.top - base.height - gap, chip.bottom + gap, bounds.top + gap, bounds.bottom - base.height - gap,
+        ...others.flatMap((r) => [r.top - base.height - gap, r.bottom + gap])]);
+      // Check the actual edges as before, including fractional viewport coordinates.
+      const validXs = [...xs].filter((left) => left >= bounds.left + 2 && left + base.width <= bounds.right - 2);
+      const validYs = [...ys].filter((top) => top >= bounds.top + 2 && top + base.height <= bounds.bottom - 2);
+      const candidates = [];
+      for (const left of validXs) {
+        const right = left + base.width;
+        for (const top of validYs) {
+          const bottom = top + base.height;
+          if (others.some((other) => overlaps(left, top, right, bottom, other))) continue;
+          candidates.push({ left, top, right, bottom, distance: Math.hypot(left - base.left, top - base.top) });
+        }
+      }
+      candidates.sort((a, b) => a.distance - b.distance);
       for (const candidate of candidates) {
         placed.push(candidate);
         if (fit(i + 1)) return true;
@@ -1024,13 +1069,14 @@ export function mountBridgeTable(ctx) {
       }
       return false;
     };
-    fit(0);
-    words.forEach((word, i) => {
-      const base = boxes[i], at = placed[i];
-      if (!at) return; // Retain the seat-relative CSS anchor.
-      word.style.translate = `${at.left - base.left}px ${at.top - base.top}px`;
-      word.classList.toggle('bridge-auction-word--shifted', Math.abs(at.left - base.left) > 1 || Math.abs(at.top - base.top) > 1);
+    if (!fit(0)) return; // Retain the seat-relative CSS anchors.
+    const shifts = placed.map((at, i) => {
+      const dx = at.left - boxes[i].left;
+      const dy = at.top - boxes[i].top;
+      return { translate: `${dx}px ${dy}px`, shifted: Math.abs(dx) > 1 || Math.abs(dy) > 1 };
     });
+    speechPlacement = { key, shifts };
+    apply(shifts);
   }
 
   /** Focus the first enabled dock control (open) or the opener (closed). */
@@ -1121,6 +1167,17 @@ export function mountBridgeTable(ctx) {
     }
   }
 
+  function syncTipPosition() {
+    const box = C.host.querySelector?.('.bridge-bid-explain');
+    if (!box || box.hasAttribute?.('data-empty') || !box.textContent) return;
+    const status = C.host.querySelector('.bridge-bottom-status')?.getBoundingClientRect?.();
+    if (!status) return;
+    // Tight docks use the transient footer message lane, never a bid cell.
+    for (const key of ['left', 'top', 'width', 'height']) {
+      box.style.setProperty(`--tip-${key}`, `${status[key]}px`);
+    }
+  }
+
   // #414: hover/focus on a legal candidate reveals the bot partner's reading in the dock's status
   // line (text only, no re-render, so focus and the keyboard flow are untouched); leaving clears it.
   function showTip(ev) {
@@ -1128,13 +1185,14 @@ export function mountBridgeTable(ctx) {
     const box = C.host.querySelector?.('.bridge-bid-explain');
     if (!box) return;
     const said = btn && !btn.disabled ? btn.dataset?.explain || '' : '';
-    const status = C.host.querySelector('.bridge-bottom-status')?.getBoundingClientRect?.();
-    if (said && status) {
-      // Tight docks use the transient footer message lane, never a bid cell.
-      for (const key of ['left','top','width','height']) box.style.setProperty(`--tip-${key}`, `${status[key]}px`);
-    }
+    if (box.textContent !== said) settledDock = undefined;
     box.textContent = said;
-    if (said) box.removeAttribute?.('data-empty'); else box.setAttribute?.('data-empty', '1');
+    if (said) {
+      box.removeAttribute?.('data-empty');
+      syncTipPosition();
+    } else {
+      box.setAttribute?.('data-empty', '1');
+    }
   }
 
   function hideTip() { showTip(null); }
@@ -1259,14 +1317,31 @@ export function mountBridgeTable(ctx) {
     }
   }
 
+  function cancelRefitFrame() {
+    refitGeneration += 1;
+    if (refitFrame !== null) C.doc?.defaultView?.cancelAnimationFrame?.(refitFrame);
+    refitFrame = null;
+  }
+
   function refit() {
     if (disposed) return;
+    cancelRefitFrame();
+    const generation = refitGeneration;
     // A rotation must not turn an implicitly open dock into a closed one.
     if (model.canCall && model.bidOpen == null) model.bidOpen = Boolean(C.host.querySelector('.bridge-bidbox'));
     motion.cancelFlights();
     render();
-    C.doc?.defaultView?.requestAnimationFrame?.(() => {
-      if (!disposed) { fitStage(); placeDock(); placeSpeech(); }
+    if (disposed || generation !== refitGeneration) return;
+    // The shell may change compact mode after our synchronous render.
+    const view = C.doc?.defaultView;
+    if (!view?.requestAnimationFrame) return;
+    refitFrame = view.requestAnimationFrame(() => {
+      if (disposed || generation !== refitGeneration) return;
+      refitFrame = null;
+      fitStage();
+      placeDock();
+      syncTipPosition();
+      placeSpeech();
     });
   }
 
@@ -1400,8 +1475,6 @@ export function mountBridgeTable(ctx) {
       render();
     });
 
-    // The shell's own resize handler may flip the compact class after this one: refit once more
-    // on the next frame (fitStage is idempotent, no observer loop).
     const view = C.doc?.defaultView;
     if (!C.coordinated) view?.addEventListener?.('resize', refit);
     C.host.addEventListener('click', onClick);
@@ -1413,6 +1486,7 @@ export function mountBridgeTable(ctx) {
     placeSpeech();
     return () => {
       disposed = true;
+      cancelRefitFrame();
       C.modeClock.dispose();
       messages.dispose();
       view?.removeEventListener?.('resize', refit);

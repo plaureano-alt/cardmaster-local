@@ -41,9 +41,35 @@ export function kingDeviceViewport(doc) {
     height: doc?.documentElement?.clientHeight || win?.innerHeight || 0 };
 }
 
-const sources = new WeakMap();
+const sheetIndexes = new WeakMap();
 const mediaStates = new WeakMap();
 const initialOverflow = new WeakMap();
+
+function stageRules(sheet) {
+  if (sheetIndexes.has(sheet)) return sheetIndexes.get(sheet);
+  const index = { media: [], declarations: [] };
+  function visit(rules) {
+    for (const rule of rules) {
+      if (rule.media) index.media.push([rule.media, rule.media.mediaText]);
+      // Dialogs and settings follow the physical screen even below the floor.
+      const selector = rule.selectorText || '';
+      const viewportOverlay = (selector.includes('.ov') && !selector.includes('.auction-dock'))
+        || /#ov\b|#modal\b|#leaderboard-overlay\b|\.modal\b|\.cm-list-overlay\b|\.cm-bots\b|\.lobby-help\b/.test(selector)
+        || isExtraViewportOverlay(selector);
+      if (rule.style && !viewportOverlay) {
+        for (const name of rule.style) {
+          const value = rule.style.getPropertyValue(name);
+          if (/[\d.]d?v[wh]\b/.test(value))
+            index.declarations.push([rule.style, name, value, rule.style.getPropertyPriority(name)]);
+        }
+      }
+      if (rule.cssRules) visit(rule.cssRules);
+    }
+  }
+  visit(sheet.cssRules || []);
+  sheetIndexes.set(sheet, index);
+  return index;
+}
 
 /** Below the floor, viewport CSS follows the stage, not the smaller device.
  * Preserve pointer, motion and all other user preferences. Restore byte-for-byte
@@ -58,43 +84,27 @@ function stageMedia(doc, stage, short = false) {
   if (previous?.key === key && previous.sheets.length === sheets.length
     && sheets.every((sheet, i) => sheet === previous.sheets[i])) return;
   mediaStates.set(doc, { key, sheets });
-  function visit(rules) {
-    for (const rule of rules) {
-      if (rule.media) {
-        if (!sources.has(rule)) sources.set(rule, rule.media.mediaText);
-        const source = sources.get(rule);
-        rule.media.mediaText = stage ? source.replace(/\((min|max)-(width|height):\s*([\d.]+)px\)|\(orientation:\s*(portrait|landscape)\)/g,
-          (_match, limit, axis, value, orientation) => {
-            // Keep the released short-phone renderer, but give its viewport
-            // units the full authored height. No tiny-device subtiers.
-            const size = axis === 'width' ? stage.viewportW : short ? 500 : stage.viewportH;
-            const pass = orientation ? (orientation === 'landscape'
-              ? stage.viewportW > stage.viewportH : stage.viewportH >= stage.viewportW)
-              : limit === 'min' ? size >= Number(value) : size <= Number(value);
-            return pass ? '(min-width: 0px)' : '(max-width: 0px)';
-          }) : source;
-      }
-      // Shell dialogs and settings are viewport overlays, not floor furniture.
-      // Their vw/vh constraints must follow the physical screen, even while
-      // the King table itself uses the larger authored stage.
-      const selector = rule.selectorText || '';
-      const viewportOverlay = (selector.includes('.ov') && !selector.includes('.auction-dock'))
-        || /#ov\b|#modal\b|#leaderboard-overlay\b|\.modal\b|\.cm-list-overlay\b|\.cm-bots\b|\.lobby-help\b/.test(selector)
-        || isExtraViewportOverlay(selector);
-      if (rule.style && !viewportOverlay) {
-        if (!sources.has(rule)) sources.set(rule, [...rule.style].map(name =>
-          [name, rule.style.getPropertyValue(name), rule.style.getPropertyPriority(name)])
-          .filter(([, value]) => /[\d.]d?v[wh]\b/.test(value)));
-        for (const [name, value, priority] of sources.get(rule)) {
-          rule.style.setProperty(name, stage ? value.replace(/([\d.]+)d?v([wh])\b/g,
-            (_m, n, axis) => `${Number(n) * (axis === 'w' ? stage.viewportW : stage.viewportH) / 100}px`)
-            : value, priority);
-        }
-      }
-      if (rule.cssRules) visit(rule.cssRules);
+  for (const sheet of sheets) {
+    const { media, declarations } = stageRules(sheet);
+    for (const [query, source] of media) {
+      const text = stage ? source.replace(/\((min|max)-(width|height):\s*([\d.]+)px\)|\(orientation:\s*(portrait|landscape)\)/g,
+        (_match, limit, axis, value, orientation) => {
+          // Keep the released short-phone renderer, but give its viewport
+          // units the full authored height. No tiny-device subtiers.
+          const size = axis === 'width' ? stage.viewportW : short ? 500 : stage.viewportH;
+          const pass = orientation ? (orientation === 'landscape'
+            ? stage.viewportW > stage.viewportH : stage.viewportH >= stage.viewportW)
+            : limit === 'min' ? size >= Number(value) : size <= Number(value);
+          return pass ? '(min-width: 0px)' : '(max-width: 0px)';
+        }) : source;
+      if (query.mediaText !== text) query.mediaText = text;
+    }
+    for (const [style, name, source, priority] of declarations) {
+      const value = stage ? source.replace(/([\d.]+)d?v([wh])\b/g,
+        (_m, n, axis) => `${Number(n) * (axis === 'w' ? stage.viewportW : stage.viewportH) / 100}px`) : source;
+      if (style.getPropertyValue(name) !== value) style.setProperty(name, value, priority);
     }
   }
-  for (const sheet of sheets) visit(sheet.cssRules || []);
 }
 
 /** Establish a real extent before measuring cards/chrome. A viewport-sized
@@ -110,8 +120,9 @@ export function syncKingStage(doc, active) {
   if (!body?.style?.setProperty || !device.width || !device.height) return null;
   if (active && !initialOverflow.has(doc)) initialOverflow.set(doc, body.style.overflow);
   const stage = active ? kingPlayViewport(device.width, device.height) : null;
-  if (stage?.profile) body.setAttribute('data-king-fit', stage.profile);
-  else if (body.hasAttribute?.('data-king-fit')) {
+  if (stage?.profile) {
+    if (body.getAttribute?.('data-king-fit') !== stage.profile) body.setAttribute('data-king-fit', stage.profile);
+  } else if (body.hasAttribute?.('data-king-fit')) {
     body.removeAttribute('data-king-fit');
     for (const edge of ['top', 'bottom', 'left', 'right']) body.style.removeProperty(`--king-visible-${edge}`);
   }
@@ -123,14 +134,16 @@ export function syncKingStage(doc, active) {
   let grid = doc.getElementById?.('king-stage');
   body.classList?.toggle('king-stage-scroll', scrolling);
   if (scrolling) {
-    body.style.setProperty('--king-stage-w', `${stage.viewportW}px`);
-    body.style.setProperty('--king-stage-h', `${stage.viewportH}px`);
-    body.style.setProperty('--king-screen-w', `${device.width}px`);
+    for (const [name, size] of [['--king-stage-w', stage.viewportW], ['--king-stage-h', stage.viewportH],
+      ['--king-screen-w', device.width]]) {
+      const value = `${size}px`;
+      if (body.style.getPropertyValue?.(name) !== value) body.style.setProperty(name, value);
+    }
     // The floor notice remains subfloor-only; supported play pixels stay put.
     if (below) body.setAttribute('data-king-floor',
       `KING: minimum ${stage.width} × ${stage.height} CSS px — scroll to explore`);
     else body.removeAttribute?.('data-king-floor');
-    body.style.overflow = 'hidden';
+    if (body.style.overflow !== 'hidden') body.style.overflow = 'hidden';
     if (!grid && doc.createElement) {
       const port = doc.createElement('div');
       port.id = 'king-scrollport';
@@ -146,13 +159,15 @@ export function syncKingStage(doc, active) {
     }
   } else {
     if (grid) grid.parentElement.replaceWith(...grid.childNodes);
-    body.style.removeProperty('--king-stage-w');
-    body.style.removeProperty('--king-stage-h');
-    body.style.removeProperty('--king-screen-w');
+    for (const name of ['--king-stage-w', '--king-stage-h', '--king-screen-w']) {
+      if (body.style.getPropertyValue?.(name) !== '') body.style.removeProperty(name);
+    }
     body.removeAttribute?.('data-king-floor');
-    if (active) body.style.overflow = 'hidden';
-    else if (initialOverflow.has(doc)) {
-      body.style.overflow = initialOverflow.get(doc);
+    if (active) {
+      if (body.style.overflow !== 'hidden') body.style.overflow = 'hidden';
+    } else if (initialOverflow.has(doc)) {
+      const original = initialOverflow.get(doc);
+      if (body.style.overflow !== original) body.style.overflow = original;
       initialOverflow.delete(doc);
     }
   }

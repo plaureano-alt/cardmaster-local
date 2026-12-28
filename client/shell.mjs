@@ -41,7 +41,7 @@ import { mountSuecaTable } from './sueca-table.mjs';
 import { mountBridgeTable } from './bridge-table.mjs';
 import { cardArtStyle } from './card-art.mjs';
 import { cardSound } from './card-sound.mjs';
-import { colorblindSheetURL } from './card-art.mjs';
+import { colorblindSheetURL, preloadCardArt } from './card-art.mjs';
 import { slotForSeat } from './layout.mjs';
 import { mountKingHud } from './kinghud.mjs';
 import {
@@ -672,6 +672,7 @@ export function mountShell(ctx) {
           }
         }
         watchViewport(host);
+        preloadCardArt(C.doc, { colorblind: Boolean(C.settings?.get?.('cb_suits')) });
         if (online.mountExtra(host)) return '';
         const tableCtx = {
           doc: C.doc,

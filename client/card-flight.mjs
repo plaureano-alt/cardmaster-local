@@ -82,19 +82,22 @@ export function cardFlights({ host, spec, reduced = () => false }) {
       const batch = pending;
       pending = [];
       if (reduced()) return;
+      const ready = [];
       for (const flight of batch) {
         const el = spec.target(host, flight.seat, flight.card);
         const end = rectOf(el);
-        if (!el || !end) continue;
+        if (!el?.animate || !end) continue;
         const startScale = Math.min(4, Math.max(.2, flight.from.width / end.width));
         const dx = flight.from.left + flight.from.width / 2 - end.left - end.width / 2;
         const dy = flight.from.top + flight.from.height / 2 - end.top - end.height / 2;
         // Source already coincides with the slot: nothing to fly, never hold the collection.
         if (Math.abs(dx) < .5 && Math.abs(dy) < .5 && Math.abs(startScale - 1) < .01) continue;
-        const origin = { getBoundingClientRect: () => ({ ...flight.from,
-          right: flight.from.left + flight.from.width, bottom: flight.from.top + flight.from.height }) };
-        const animation = flyToCentre(el, flightVector(el, origin), { x: 0, y: 0 },
-          { startScale, ...motionTokens(el, FLIGHT_MS), overshoot: 0 });
+        ready.push({ el, startScale, from: flightVector(el, flight.from, null, end) });
+      }
+      if (!ready.length) return;
+      const timing = motionTokens(ready[0].el, FLIGHT_MS);
+      for (const { el, startScale, from } of ready) {
+        const animation = flyToCentre(el, from, { x: 0, y: 0 }, { startScale, ...timing, overshoot: 0 });
         if (!animation) continue;
         active.push(animation);
         const settle = () => forget(animation);

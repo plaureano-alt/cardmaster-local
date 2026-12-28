@@ -3930,6 +3930,7 @@ body.light .bridge-chrome :is(.bridge-leave, .bridge-help-btn) { background: var
 
 /* #518: velvet baize and brass lamp. Inset painted rails do not alter boxes. */
 .table-surface .felt {
+  isolation: isolate;
   border-color: color-mix(in srgb, var(--home-king) 48%, var(--line));
   background: radial-gradient(ellipse 68% 58% at 50% 46%, var(--felt-lamp-glow), transparent 68%),
     radial-gradient(ellipse 82% 74% at 50% 50%, color-mix(in srgb, var(--home-king) 14%, transparent), transparent 72%),
@@ -3964,6 +3965,7 @@ body.playing #table .auc.auction-dock.action-emphasis .rung.cur { border-color: 
 #table .auction-dock .pass, #table .auction-dock .ownctl .btn { border-radius: 999px; }
 
 .sueca-felt {
+  isolation: isolate;
   border-color: color-mix(in srgb, var(--home-sueca) 60%, var(--line));
   background: radial-gradient(ellipse 64% 56% at 50% 48%, var(--felt-lamp-glow), transparent 68%),
     radial-gradient(ellipse 88% 78% at 50% 50%, var(--sueca-felt-bg), var(--sueca-felt-edge));
@@ -3979,6 +3981,7 @@ body.playing #table .auc.auction-dock.action-emphasis .rung.cur { border-color: 
 .sueca-ft-info { background: var(--table-glass); border-top-color: var(--home-sueca); box-shadow: inset 0 3px var(--home-sueca), 0 8px 20px var(--table-shadow); }
 
 .bridge-felt {
+  isolation: isolate;
   border-color: color-mix(in srgb, var(--home-bridge) 58%, var(--line));
   background: radial-gradient(ellipse 68% 58% at 50% 48%, var(--felt-lamp-glow), transparent 66%),
     radial-gradient(ellipse 90% 82% at 50% 50%, var(--bridge-felt-bg), var(--bridge-felt-edge));

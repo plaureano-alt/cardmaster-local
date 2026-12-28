@@ -115,6 +115,12 @@ const visible = (el) => {
   return r && r.width > 0 && r.height > 0 ? r : null;
 };
 
+function measuredScoreTarget(host, team) {
+  const element = host.querySelector?.(`.sueca-ft-score .sueca-ft-row[data-team="${team}"] .sueca-pts`);
+  const rect = visible(element);
+  return rect ? { element, rect } : null;
+}
+
 /**
  * The visible score element of an absolute team: the in-felt Score row when
  * shown, including the compact score icon. Keyed by team, never by position.
@@ -123,11 +129,7 @@ const visible = (el) => {
  * @returns {Element|null}
  */
 export function scoreTarget(host, team) {
-  for (const sel of [`.sueca-ft-score .sueca-ft-row[data-team="${team}"] .sueca-pts`]) {
-    const el = host.querySelector?.(sel);
-    if (visible(el)) return el;
-  }
-  return null;
+  return measuredScoreTarget(host, team)?.element ?? null;
 }
 
 /**
@@ -139,10 +141,11 @@ export function scoreTarget(host, team) {
  */
 export function flyReceipt(env, receipt) {
   const { doc, host, later } = env;
-  const target = scoreTarget(host, receipt.team);
-  const to = visible(target);
   const from = receipt.from;
-  if (receipt.delta <= 0 || !to || !from || !doc?.createElement || !doc.body?.append) return null;
+  if (receipt.delta <= 0 || !from || !doc?.createElement || !doc.body?.append) return null;
+  const measured = measuredScoreTarget(host, receipt.team);
+  if (!measured) return null;
+  const { element: target, rect: to } = measured;
   const el = doc.createElement('div');
   el.className = 'sueca-score-receipt';
   el.setAttribute('data-team', String(receipt.team));

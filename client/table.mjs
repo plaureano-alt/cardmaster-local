@@ -1945,8 +1945,11 @@ export function mountTable(ctx) {
   const C = { ...ctx };
   let furnitureHold = null;
   const restingLayout = kingLayoutCache();
+  let compactFit = null;
   const moveSeats = seatMotion(C.doc, C.host, '.seatg');
   let contractRest = null;
+  let lastContractFit = null;
+  let penaltyFit = null;
   let contractFanOverlap = 0;
   /** the King HUD handed over by attach(); it owns the K1/K3 overlays */
   let hudRef = null;
@@ -2390,7 +2393,17 @@ export function mountTable(ctx) {
   function animateNewCards() {
     const reduced = reduceMotionPref(C);
     if (reduced) for (const animation of animations) animation.cancel();
-    const { duration, easing } = motionOptions();
+    let options;
+    const seats = new Map();
+    function flightSeat(id) {
+      if (!seats.has(id)) {
+        const seat = C.host.querySelector(`.seatg[data-seat="${id}"]`);
+        seats.set(id, { seat, seatRect: seat?.getBoundingClientRect?.() });
+      }
+      return seats.get(id);
+    }
+    const buttons = C.host.querySelectorAll('.hand .cardbtn');
+    let viewerCardWidth;
     const miniOn = Boolean(C.host.querySelector('.trick-mini'));
     const feltEl = C.host.querySelector('.felt');
     const startScale = feltEl?.getAttribute('data-tier') === 'portrait'
@@ -2409,32 +2422,40 @@ export function mountTable(ctx) {
         if (moments.collected[slot.getAttribute('data-seat')]?.card === card.getAttribute('data-card')) continue;
         if (miniOn) continue;
         seenCards.add(card);
-        const seat = C.host.querySelector(`.seatg[data-seat="${slot.getAttribute('data-seat')}"]`);
         if (!reduced && !staticTrickSnapshot) {
+          const id = slot.getAttribute('data-seat');
+          const { seat, seatRect } = flightSeat(id);
           // #189: an enlarged destination must not enlarge the source too.
           // Read the untransformed source tier, not an airborne card's bounds.
-          const source = Number(slot.getAttribute('data-seat')) === view.you
-            ? C.host.querySelector('.hand .cardbtn') : seat?.querySelector('.mini');
-          const sourceWidth = source?.offsetWidth;
+          const sourceWidth = Number(id) === view.you
+            ? (viewerCardWidth ??= buttons[0]?.offsetWidth) : seat?.querySelector('.mini')?.offsetWidth;
           const destinationWidth = card.offsetWidth;
           const incomingScale = trickGrowth?.key === 'king-playing' && sourceWidth && destinationWidth
             ? sourceWidth / destinationWidth : startScale;
-          track(flyCard(card, seat, { duration, easing, startScale: incomingScale, precise: true }), true);
+          options ??= motionOptions();
+          track(flyCard(card, seat, { ...options, seatRect, startScale: incomingScale, precise: true }), true);
         }
       }
     }
     staticTrickSnapshot = false;
     // A portrait fan reaches both edges at the support floor. Keep its
     // deal flight inside those bounds rather than bouncing past its target.
-    const overshoot = C.host.querySelector('.felt')?.getAttribute('data-tier') === 'portrait' ? 0 : .025;
+    const overshoot = feltEl?.getAttribute('data-tier') === 'portrait' ? 0 : .025;
+    const deal = [];
     let index = 0;
-    for (const button of C.host.querySelectorAll('.hand .cardbtn')) {
+    for (const button of buttons) {
       if (seenHand.has(button)) continue;
       seenHand.add(button);
-      const seat = C.host.querySelector(`.seatg[data-seat="${view.you}"]`);
-      const face = button.querySelector('.card');
-      if (!reduced && face) track(flyCard(face, seat, { duration, easing, delay: index * 50, overshoot }));
+      const face = !reduced && button.querySelector('.card');
+      if (face?.animate) deal.push({ face, delay: index * 50, endRect: face.getBoundingClientRect(),
+        localSize: { width: face.offsetWidth, height: face.offsetHeight } });
       index += 1;
+    }
+    if (deal.length) {
+      const { seat, seatRect } = flightSeat(String(view.you));
+      options ??= motionOptions();
+      for (const { face, delay, endRect, localSize } of deal)
+        track(flyCard(face, seat, { ...options, overshoot, delay, endRect, seatRect, localSize }));
     }
   }
 
@@ -2465,12 +2486,13 @@ export function mountTable(ctx) {
 
   /** Only an actual landing (or the existing bounded fallback) earns a receipt. */
   function arriveScore(id) {
-    if (id !== moments.scoreId || moments.score?.stage !== 'flight') return;
+    if (id !== moments.scoreId || moments.score?.stage !== 'flight') return false;
     const remaining = [...scoreFlights].filter(flight => flight.id === id);
-    if (remaining.some(flight => ['running', 'paused'].includes(flight.effect.playState))) return;
+    if (remaining.some(flight => ['running', 'paused'].includes(flight.effect.playState))) return false;
     for (const flight of remaining) finishScoreFlight(flight);
     moments.score.stage = 'arrived';
     render();
+    return true;
   }
 
   /**
@@ -2597,9 +2619,9 @@ export function mountTable(ctx) {
           timeout: options.duration + 600,
           done: () => {
             finishScoreFlight(airborne);
-            arriveScore(airborne.id);
+            const rendered = arriveScore(airborne.id);
             // An older flight may be the last outstanding promise after takeover.
-            render();
+            if (!rendered) render();
           },
         });
       }
@@ -2682,20 +2704,30 @@ export function mountTable(ctx) {
       // F5 shrinks into the seat stack's rendered mini tier; an unmeasurable
       // mini (hidden dock, zero rect) keeps D18's .45 pile constant.
       const mini = seat?.querySelector('.mini');
-      const miniW = mini ? mini.getBoundingClientRect().width : 0;
+      const miniRect = mini?.getBoundingClientRect();
+      const miniW = miniRect?.width || 0;
       const stack = seat?.querySelector('.stack');
       // Compact phones replace the minis with a count circle. Collection
       // still lands on that stack, not halfway between it and the name box.
-      const target = miniW ? mini : stack?.getBoundingClientRect().width ? stack : seat;
-      for (const card of cards) {
-        // Transfer the live winner pulse into WAAPI without a size jump. Its
-        // transformed bounds are NOT the static tier used for the landing ratio.
-        const paintedWidth = card.getBoundingClientRect().width;
-        card.classList.remove('won-pop');
-        const width = card.getBoundingClientRect().width;
+      const stackRect = !miniW && stack?.getBoundingClientRect();
+      const target = miniW ? mini : stackRect?.width ? stack : seat;
+      const targetRect = miniW ? miniRect : stackRect?.width ? stackRect : seat?.getBoundingClientRect?.();
+      const paintedWidths = cards.map(card => card.getBoundingClientRect().width);
+      for (const card of cards) card.classList.remove('won-pop');
+      const flights = cards.map((card, i) => {
+        const endRect = card.getBoundingClientRect();
+        const css = card.ownerDocument?.defaultView?.getComputedStyle?.(card);
+        const localSize = css?.boxSizing === 'border-box'
+          ? { width: parseFloat(css.width), height: parseFloat(css.height) }
+          : { width: card.offsetWidth, height: card.offsetHeight };
+        return { card, endRect, localSize, paintedWidth: paintedWidths[i] };
+      });
+      for (const { card, endRect, localSize, paintedWidth } of flights) {
+        const width = endRect.width;
         const startScale = width ? paintedWidth / width : 1;
         const pileScale = miniW && width ? miniW / width : .45;
-        const effect = flyCard(card, target, { ...options, collect: true, startScale, pileScale, precise: true });
+        const effect = flyCard(card, target, { ...options, collect: true, startScale, pileScale,
+          precise: true, endRect, seatRect: targetRect, localSize });
         track(effect, true);
         if (effect) effects.push(effect);
       }
@@ -2923,10 +2955,6 @@ export function mountTable(ctx) {
     for (const group of felt.querySelectorAll('.seatg')) {
       group.classList[shortBox ? 'add' : 'remove']('short');
     }
-    for (const k of Object.keys(vars)) {
-      if (UNITLESS_VARS.has(k)) felt.style.setProperty(`--${k}`, String(round2(vars[k])));
-      else felt.style.setProperty(`--${k}`, `${round2(vars[k])}px`);
-    }
     // P4c: the felt BOX also re-fits on resize — the inline width/height was
     // authored for the reference pair at mount time, so a rotation from a
     // portrait phone to landscape (or a desktop window resize) must rewrite
@@ -2935,31 +2963,56 @@ export function mountTable(ctx) {
     felt.style.height = `${round2(portraitBox ? fit.availH : fit.boxH)}px`;
     felt.setAttribute('data-scale', String(round2(scale)));
     const hand = felt.querySelector('.hand');
-    if (stage?.profile && felt.clientWidth && felt.clientHeight && C.doc.body.classList.contains('playing')) {
-      // A fitted surface has no authored-stage cache. Rebuild from the current
-      // allocation on rotation, inset changes and keyed DOM reconciliation.
-      restingLayout.clear();
-      contractRest = null;
+    const playing = C.doc.body?.classList?.contains('playing');
+    const feltWidth = felt.clientWidth, feltHeight = felt.clientHeight;
+    const fitted = stage?.profile && playing && feltWidth && feltHeight;
+    const rootStyle = deviceWindow.getComputedStyle?.(C.doc.documentElement);
+    const hostStyle = deviceWindow.getComputedStyle?.(C.host);
+    const layoutKey = JSON.stringify([minimum.width, minimum.height, tier,
+      round2(portraitBox ? viewportW : fit.boxW), round2(portraitBox ? fit.availH : fit.boxH),
+      round2(fit.feltW), round2(fit.feltH), feltWidth, feltHeight, playing,
+      C.host.classList.contains('compact-table'), deviceWindow.visualViewport?.scale,
+      C.doc.documentElement?.lang, rootStyle?.fontSize,
+      rootStyle?.getPropertyValue('--ts'), hostStyle?.getPropertyValue('--ts'),
+      view.you, (view.roster || []).map(r =>
+        [r?.name, r?.level, r?.difficulty, r?.registered, r?.anonymous])]);
+    const restored = !fitted && restingLayout.restore(layoutKey, felt);
+    if (!restored) lastContractFit = null;
+    for (const [k, n] of Object.entries(vars)) {
+      const name = `--${k}`;
+      if (restored && restingLayout.ownsProperty(name)) continue;
+      const value = UNITLESS_VARS.has(k) ? String(round2(n)) : `${round2(n)}px`;
+      if (felt.style.getPropertyValue?.(name) !== value) felt.style.setProperty(name, value);
+    }
+    if (fitted) {
       const width = felt.clientWidth;
-      const compact = kingCompactLayout(width, felt.clientHeight, shortBox);
+      const height = felt.clientHeight;
+      const count = Number(hand?.getAttribute('data-count'));
+      const round = felt.querySelector('.played-penalties')?.getAttribute('data-round');
+      const key = JSON.stringify([layoutKey, width, height, shortBox, count, view.phase, round]);
+      if (compactFit?.key !== key || compactFit.felt !== felt) {
+        if (!compactFit) restingLayout.clear();
+        contractRest = null;
+        compactFit = { key, felt, compact: kingCompactLayout(width, height, shortBox), fan: compactFan(width, count) };
+        for (const group of felt.querySelectorAll('.seatg')) {
+          group.style.removeProperty('width');
+          group.style.removeProperty('flex-direction');
+          const chip = group.querySelector('.chip');
+          chip?.classList.remove('king-name-wrap');
+          chip?.style.removeProperty('height');
+        }
+      }
+      const { compact, fan } = compactFit;
       felt.style.setProperty('--fit-chip', `${shortBox ? 112 : Math.min(112, Math.floor((width - 150) / 2) - 8)}px`);
       felt.style.setProperty('--full-fan-half', `${compact.fan.width / 2}px`);
-      felt.toggleAttribute('data-low-felt', shortBox && felt.clientHeight < 268);
+      felt.toggleAttribute('data-low-felt', shortBox && height < 268);
       felt.style.setProperty('--compact-fan-step', `${compact.fan.step}px`);
       felt.style.setProperty('--fi-top', '8px');
       felt.style.setProperty('--fi-side', '8px');
       felt.style.setProperty('--fb', '8px');
       if (hand) {
-        const fan = compactFan(width, Number(hand.getAttribute('data-count')));
         hand.style.setProperty('--fanov', `${fan.overlap}px`);
         for (const k of ['step','overlap','width']) hand.setAttribute(`data-${k}`, String(fan[k]));
-      }
-      for (const group of felt.querySelectorAll('.seatg')) {
-        group.style.removeProperty('width');
-        group.style.removeProperty('flex-direction');
-        const chip = group.querySelector('.chip');
-        chip?.classList.remove('king-name-wrap');
-        chip?.style.removeProperty('height'); // #189 may have set an inline !important in fallback.
       }
       fitKingBadgeRows(felt);
       const trick = liveTricks(felt)[0];
@@ -2968,6 +3021,7 @@ export function mountTable(ctx) {
       positionFurniture(felt, 1);
       return;
     }
+    compactFit = null;
     felt.style.removeProperty?.('--compact-fan-step');
     felt.style.removeProperty?.('--fit-chip');
     felt.style.removeProperty?.('--full-fan-half');
@@ -2980,21 +3034,10 @@ export function mountTable(ctx) {
       hand.setAttribute('data-step', String(fan.step));
       hand.setAttribute('data-width', String(fan.width));
     }
-    const rootStyle = deviceWindow.getComputedStyle?.(C.doc.documentElement);
-    const hostStyle = deviceWindow.getComputedStyle?.(C.host);
     // Subfloor resizes pan the same authored stage; they must not refit it.
     // The shell first renders offscreen, before body.playing establishes the
     // final flex geometry. Treat entering that mounted surface as a new fit.
-    const layoutKey = JSON.stringify([minimum.width, minimum.height, tier,
-      round2(portraitBox ? viewportW : fit.boxW), round2(portraitBox ? fit.availH : fit.boxH),
-      round2(fit.feltW), round2(fit.feltH),
-      C.doc.body?.classList?.contains('playing'),
-      C.host.classList.contains('compact-table'), deviceWindow.visualViewport?.scale,
-      C.doc.documentElement?.lang, rootStyle?.fontSize,
-      rootStyle?.getPropertyValue('--ts'), hostStyle?.getPropertyValue('--ts'),
-      view.you, (view.roster || []).map(r =>
-        [r?.name, r?.level, r?.difficulty, r?.registered, r?.anonymous])]);
-    if (restingLayout.restore(layoutKey, felt)) {
+    if (restored) {
       fitKingBadgeRows(felt);
       const bounds = felt.getBoundingClientRect();
       const toFelt = rect => ({ x: rect.left - bounds.left,
@@ -3171,11 +3214,32 @@ export function mountTable(ctx) {
     if (!bounds) return;
     const toFelt = (rect) => ({ x: rect.left - bounds.left, y: rect.top - bounds.top,
       w: rect.width, h: rect.height });
+    const area = { x: 0, y: 0, w: bounds.width, h: bounds.height };
+    const twins = [['.last-trick', 'trick'], ['.ifbox.score', 'score']].map(([selector, box]) => ({
+      panel: felt.querySelector(selector), icon: felt.querySelector(`.ifbox-icon[data-box="${box}"]`),
+    })).filter(({ panel, icon }) => panel && icon);
+    const finish = (fits, blocks) => {
+      for (const { panel, icon } of twins) {
+        panel.classList[fits ? 'remove' : 'add']('off');
+        panel.setAttribute('aria-hidden', String(!fits));
+        icon.classList[fits ? 'add' : 'remove']('off');
+        icon.setAttribute('aria-hidden', String(fits));
+        icon.setAttribute('tabindex', fits ? '-1' : '0');
+      }
+      positionPlayedPenalties(felt, bounds, toFelt);
+      positionContractBox(felt, bounds, toFelt);
+      return { area, blocks, toFelt };
+    };
+    // The fitted profile always uses icons; never unhide the panels to
+    // measure a mode we cannot select. Its popup uses the full-size miniature.
+    if (C.doc.body?.hasAttribute?.('data-king-fit')) {
+      felt.style.setProperty('--fi-side', '8px');
+      return finish(false, []);
+    }
     const blocks = ['.chip', '.stack', '.seatg .ifbox']
       .flatMap((selector) => [...felt.querySelectorAll(selector)])
       .map((el) => toFelt(el.getBoundingClientRect()))
       .filter((rect) => rect.w > 0 && rect.h > 0);
-    const area = { x: 0, y: 0, w: bounds.width, h: bounds.height };
     // Rectangular bounds alone miss the curved felt clip (#153 at 665×760).
     // Reuse the table's ellipse clearance, reading the actual responsive radii.
     const css = C.doc.defaultView?.getComputedStyle?.(felt);
@@ -3223,25 +3287,11 @@ export function mountTable(ctx) {
       ltBox?.style.setProperty('--lt-s', String(fitted));
       readableCross = 36 * fitted >= 30 && !(title?.scrollWidth > title?.clientWidth);
     }
-    const twins = [['.last-trick', 'trick'], ['.ifbox.score', 'score']].map(([selector, box]) => ({
-      panel: felt.querySelector(selector), icon: felt.querySelector(`.ifbox-icon[data-box="${box}"]`),
-    })).filter(({ panel, icon }) => panel && icon);
     // Measure both before committing either mode: a long name or obstacle on
     // one side must never leave the opposite corner in a different mode.
     for (const { panel } of twins) panel.classList.remove('off');
-    const fitted = C.doc.body?.hasAttribute?.('data-king-fit');
-    if (fitted) felt.style.setProperty('--fi-side', '8px');
-    const fits = !fitted && readableCross && twins.every(({ panel }) => fitFurniture(toFelt(panel.getBoundingClientRect()), area, blocks));
-    for (const { panel, icon } of twins) {
-      panel.classList[fits ? 'remove' : 'add']('off');
-      panel.setAttribute('aria-hidden', String(!fits));
-      icon.classList[fits ? 'add' : 'remove']('off');
-      icon.setAttribute('aria-hidden', String(fits));
-      icon.setAttribute('tabindex', fits ? '-1' : '0');
-    }
-    positionPlayedPenalties(felt, bounds, toFelt);
-    positionContractBox(felt, bounds, toFelt);
-    return { area, blocks, toFelt };
+    const fits = readableCross && twins.every(({ panel }) => fitFurniture(toFelt(panel.getBoundingClientRect()), area, blocks));
+    return finish(fits, blocks);
   }
 
   /** Place the contract after the other furniture and the fitted trick cross. */
@@ -3262,20 +3312,26 @@ export function mountTable(ctx) {
         if (el.classList.contains('hand')) { rect.y -= 12; rect.h += 12; }
         return rect;
       });
-    // Reserve the same full-hand envelope used by #468 even on a mid-hand resume.
-    const envelope = kingPlayedEnvelope(felt, contractFanOverlap, 13);
-    for (const rect of envelope?.obstacles || []) {
-      const r = toFelt(rect);
-      r.y -= 12; r.h += 12;
-      obstacles.push(r);
-    }
     const inset = Math.max(16, parseFloat(felt.style.getPropertyValue('--fi-side')) || 16);
     const size = { w: box.offsetWidth, h: box.offsetHeight };
     const key = JSON.stringify([view.handIndex, bounds.width, bounds.height, size, inset, box.textContent]);
-    const saved = contractRest?.key === key ? contractRest.at : null;
-    const clear = saved && obstacles.every(r => saved.x + size.w + 9 <= r.x || saved.x >= r.x + r.w + 9
-      || saved.y + size.h + 9 <= r.y || saved.y >= r.y + r.h + 9);
-    const at = clear ? saved : contractBoxPosition({ w: bounds.width, h: bounds.height }, size, obstacles, inset);
+    // A score or banner can patch away inline coordinates while leaving
+    // every obstacle in place. Only rebuild the full-hand probe on a miss.
+    const fitKey = JSON.stringify([key, view.phase, contractFanOverlap, obstacles]);
+    let at = lastContractFit?.at;
+    if (lastContractFit?.key !== fitKey) {
+      const envelope = kingPlayedEnvelope(felt, contractFanOverlap, 13);
+      for (const rect of envelope?.obstacles || []) {
+        const r = toFelt(rect);
+        r.y -= 12; r.h += 12;
+        obstacles.push(r);
+      }
+      const saved = contractRest?.key === key ? contractRest.at : null;
+      const clear = saved && obstacles.every(r => saved.x + size.w + 9 <= r.x || saved.x >= r.x + r.w + 9
+        || saved.y + size.h + 9 <= r.y || saved.y >= r.y + r.h + 9);
+      at = clear ? saved : contractBoxPosition({ w: bounds.width, h: bounds.height }, size, obstacles, inset);
+      lastContractFit = { key: fitKey, at };
+    }
     box.toggleAttribute('data-layout-conflict', !at);
     if (at) {
       contractRest = { key, at };
@@ -3299,15 +3355,33 @@ export function mountTable(ctx) {
       .map((el) => toFelt(el.getBoundingClientRect()));
     const inset = C.doc.body?.dataset?.kingFit === 'portrait' ? 4
       : Math.max(16, parseFloat(felt.style.getPropertyValue('--fi-side')) || 16);
+    // Reconciliation can remove inline positions without changing the clear
+    // space. Reuse the last scan only for the same bounds and live obstacles.
+    const obstacleKey = JSON.stringify([bounds.width, bounds.height, inset, obstacles]);
+    const previous = penaltyFit?.key === obstacleKey ? penaltyFit.positions : null;
+    const positions = new Map();
+    penaltyFit = { key: obstacleKey, positions };
     const find = (w, h, extra = []) => {
+      const key = JSON.stringify([w, h, extra]);
+      if (previous?.has(key)) {
+        const at = previous.get(key);
+        positions.set(key, at);
+        return at;
+      }
+      const occupied = obstacles.concat(extra);
       // Scan whole pixels: the fixed cross and seat can leave a clearance
       // narrower than the former 4px step for the expanded phone panel.
       for (let y = bounds.height - h - 28; y >= bounds.height / 2; y -= 1) {
         for (let x = inset; x + w <= bounds.width / 2; x += 4) {
-          if ([...obstacles, ...extra].every((r) => x + w + 6 <= r.x || x >= r.x + r.w + 6
-            || y + h + 6 <= r.y || y >= r.y + r.h + 6)) return { x, y };
+          if (occupied.every((r) => x + w + 6 <= r.x || x >= r.x + r.w + 6
+            || y + h + 6 <= r.y || y >= r.y + r.h + 6)) {
+            const at = { x, y };
+            positions.set(key, at);
+            return at;
+          }
         }
       }
+      positions.set(key, null);
       return null;
     };
     const full = find(panel.offsetWidth, panel.offsetHeight);

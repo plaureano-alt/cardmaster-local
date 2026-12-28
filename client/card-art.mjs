@@ -29,6 +29,25 @@ export const BACK = 'assets/cards/back.png';
 
 /** Every shipped art file the client loads for one game (4 sheets + the back). */
 export const ART_FILES = Object.freeze([...Object.values(SHEETS), BACK]);
+const preloadedArt = new Set();
+
+/** Start fetching and decoding the selected deck without blocking table mount. */
+export function preloadCardArt(doc, { colorblind = false } = {}) {
+  const win = doc?.defaultView;
+  if (!win?.Image) return;
+
+  const files = colorblind ? [...Object.values(COLORBLIND_SHEETS), BACK] : ART_FILES;
+  for (const file of files) {
+    const url = assetURL(file);
+    if (preloadedArt.has(url)) continue;
+    preloadedArt.add(url);
+    const img = new win.Image();
+    img.decoding = 'async';
+    img.onerror = () => { preloadedArt.delete(url); };
+    img.src = url;
+    img.decode?.().catch(() => { preloadedArt.delete(url); });
+  }
+}
 
 /** All 52 card tokens, e.g. `10S`. */
 export const ALL_TOKENS = Object.freeze(
