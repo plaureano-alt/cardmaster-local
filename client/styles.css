@@ -1467,7 +1467,7 @@ body.playing .felt .ifbox.score { right: var(--fi-side) !important; left: auto !
 .felt .ifbox-icon svg { width: 100%; height: 100%; fill: none; stroke: currentColor; stroke-width: 1.5; }
 .felt .last-trick.off, .felt .ifbox.score.off, .felt .ifbox-icon.off { display: none !important; }
 .felt .furniture-pop {
-  position: absolute; z-index: 12; box-sizing: border-box;
+  position: absolute; z-index: 20; box-sizing: border-box;
   left: 50%; top: 50%; width: min(60%, calc(560px * var(--fs, 1)));
   transform: translate(-50%, -50%) scale(.96); opacity: 0;
   visibility: hidden; pointer-events: none;
@@ -1536,6 +1536,7 @@ body.motion-on .felt .furniture-pop { transition-duration: 10ms; }
 .felt .played-penalties.compact > summary { display: block; }
 .felt .played-penalties.compact:not([open]) > .penalty-panel { display: none; }
 .felt .played-penalties.compact > .penalty-panel { position: absolute; left: 0; bottom: 48px; }
+.felt .played-penalties.compact[open] { z-index: 10; }
 .felt .last-trick[hidden] { display: none; }
 .last-trick > b { display: block; }
 .last-trick .winner { color: var(--accent); font-weight: 700; }
@@ -3439,8 +3440,8 @@ body.playing .compact-table .auc.auction-dock.compact-actions .auction-history-d
    Both boxes get one outer size from sueca-geometry.furnitureLayout (inline
    left/top/width/height); content is centred horizontally and vertically. */
 .sueca-furniture { position: absolute; inset: 0; pointer-events: none; z-index: 4; }
-/* Popovers must escape the furniture's normal layer above the trick. */
-.sueca-furniture:has(.sueca-ft-pop) { z-index: 6; }
+/* Popovers must escape the furniture's normal layer above the trick, chooser, and end panels. */
+.sueca-furniture:has(.sueca-ft-pop) { z-index: 12; }
 .sueca-ft {
   position: absolute; box-sizing: border-box; overflow: auto;
   background: var(--panel); border: 1px solid var(--line); border-radius: 4px;
@@ -3849,7 +3850,7 @@ main[data-screen] > .home-screen-hint { position: fixed; bottom: env(safe-area-i
 /* The leaderboard's ID-specific height must not exceed the available area. */
 #leaderboard-overlay { max-height: min(760px, calc(100dvh - var(--appbar-bottom, 57px) - env(safe-area-inset-bottom, 0px) - 16px)); }
 
-#ov.open { display: flex; align-items: safe center; justify-content: center;
+#ov.open { display: flex; align-items: safe center; justify-content: center; z-index: 48;
   box-sizing: border-box; padding: var(--appbar-bottom, 57px) max(16px, env(safe-area-inset-right, 0px)) env(safe-area-inset-bottom, 0px) max(16px, env(safe-area-inset-left, 0px)); }
 #ov #modal { position: static; transform: none; box-sizing: border-box;
   max-height: calc(100dvh - var(--appbar-bottom, 57px) - env(safe-area-inset-bottom, 0px) - 16px); }
@@ -3930,7 +3931,6 @@ body.light .bridge-chrome :is(.bridge-leave, .bridge-help-btn) { background: var
 
 /* #518: velvet baize and brass lamp. Inset painted rails do not alter boxes. */
 .table-surface .felt {
-  isolation: isolate;
   border-color: color-mix(in srgb, var(--home-king) 48%, var(--line));
   background: radial-gradient(ellipse 68% 58% at 50% 46%, var(--felt-lamp-glow), transparent 68%),
     radial-gradient(ellipse 82% 74% at 50% 50%, color-mix(in srgb, var(--home-king) 14%, transparent), transparent 72%),
@@ -3965,7 +3965,6 @@ body.playing #table .auc.auction-dock.action-emphasis .rung.cur { border-color: 
 #table .auction-dock .pass, #table .auction-dock .ownctl .btn { border-radius: 999px; }
 
 .sueca-felt {
-  isolation: isolate;
   border-color: color-mix(in srgb, var(--home-sueca) 60%, var(--line));
   background: radial-gradient(ellipse 64% 56% at 50% 48%, var(--felt-lamp-glow), transparent 68%),
     radial-gradient(ellipse 88% 78% at 50% 50%, var(--sueca-felt-bg), var(--sueca-felt-edge));
@@ -3981,7 +3980,6 @@ body.playing #table .auc.auction-dock.action-emphasis .rung.cur { border-color: 
 .sueca-ft-info { background: var(--table-glass); border-top-color: var(--home-sueca); box-shadow: inset 0 3px var(--home-sueca), 0 8px 20px var(--table-shadow); }
 
 .bridge-felt {
-  isolation: isolate;
   border-color: color-mix(in srgb, var(--home-bridge) 58%, var(--line));
   background: radial-gradient(ellipse 68% 58% at 50% 48%, var(--felt-lamp-glow), transparent 66%),
     radial-gradient(ellipse 90% 82% at 50% 50%, var(--bridge-felt-bg), var(--bridge-felt-edge));
