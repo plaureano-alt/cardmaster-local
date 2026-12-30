@@ -12,8 +12,8 @@ android {
         applicationId = "com.plaureano.cardmaster.local"
         minSdk = 24
         targetSdk = 36
-        versionCode = 7
-        versionName = "1.0.6"
+        versionCode = 8
+        versionName = "1.0.7"
     }
 
     val signingValues = listOf(
@@ -44,5 +44,8 @@ android {
 
 dependencies {
     implementation(files("libs/localengine.aar"))
+    implementation("androidx.browser:browser:1.8.0")
+    implementation("androidx.credentials:credentials:1.3.0")
+    implementation("androidx.credentials:credentials-play-services-auth:1.3.0")
     testImplementation("junit:junit:4.13.2")
 }

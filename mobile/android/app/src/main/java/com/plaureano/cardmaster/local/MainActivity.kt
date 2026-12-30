@@ -18,6 +18,7 @@ import android.os.Bundle
 import android.os.IBinder
 import android.view.View
 import android.view.WindowManager
+import android.webkit.JavascriptInterface
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -26,7 +27,26 @@ import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.Toast
+import androidx.browser.customtabs.CustomTabsIntent
+import androidx.credentials.CreateCredentialResponse
+import androidx.credentials.CreatePublicKeyCredentialRequest
+import androidx.credentials.CreatePublicKeyCredentialResponse
+import androidx.credentials.CredentialManager
+import androidx.credentials.CredentialManagerCallback
+import androidx.credentials.GetCredentialRequest
+import androidx.credentials.GetCredentialResponse
+import androidx.credentials.GetPublicKeyCredentialOption
+import androidx.credentials.PublicKeyCredential
+import androidx.credentials.exceptions.CreateCredentialCancellationException
+import androidx.credentials.exceptions.CreateCredentialException
+import androidx.credentials.exceptions.CreateCredentialUnsupportedException
+import androidx.credentials.exceptions.GetCredentialCancellationException
+import androidx.credentials.exceptions.GetCredentialException
+import androidx.credentials.exceptions.GetCredentialUnsupportedException
+import androidx.credentials.exceptions.NoCredentialException
+import org.json.JSONObject
 import java.io.ByteArrayInputStream
+import java.util.concurrent.Executor
 
 class MainActivity : Activity() {
     private lateinit var webView: WebView
@@ -35,6 +55,9 @@ class MainActivity : Activity() {
     private var engine: LocalEngineService.EngineBinder? = null
     @Volatile private var currentPort = 0
     private var clearHistoryAfterLocalLoad = false
+    private var pendingGoogleAuthId: String? = null
+    private lateinit var credentialManager: CredentialManager
+    private lateinit var uiExecutor: Executor
     private val startRequestId = LocalEngineService.nextStartRequestId()
     private val activityState = ActivityEngineState(startRequestId)
     private var shownError: EngineStatus? = null
@@ -90,6 +113,7 @@ class MainActivity : Activity() {
         webView = WebView(this).apply {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
+            addJavascriptInterface(AndroidBridge(), "__cmAndroidBridge")
             webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                     return if (request.isForMainFrame) route(request.url.toString()) else false
@@ -122,6 +146,9 @@ class MainActivity : Activity() {
                         returnToLocal()
                         return
                     }
+                    if (AndroidNativeAuth.isApprovedOnlineOrigin(url)) {
+                        view.evaluateJavascript(AndroidNativeAuth.bridgeScript(), null)
+                    }
                     updateBackToLocal(url)
                 }
 
@@ -131,6 +158,9 @@ class MainActivity : Activity() {
                     ) {
                         view.clearHistory()
                         clearHistoryAfterLocalLoad = false
+                    }
+                    if (AndroidNativeAuth.isApprovedOnlineOrigin(url)) {
+                        view.evaluateJavascript(AndroidNativeAuth.bridgeScript(), null)
                     }
                     updateBackToLocal(url)
                 }
@@ -165,6 +195,8 @@ class MainActivity : Activity() {
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
             ))
         })
+        credentialManager = CredentialManager.create(this)
+        uiExecutor = Executor { command -> webView.post(command) }
         webView.requestFocus()
         startAndBind(startRequestId)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -282,6 +314,146 @@ class MainActivity : Activity() {
                     .setNeutralButton(R.string.keep_running) { _, _ -> moveTaskToBack(true) }
                     .setNegativeButton(R.string.cancel, null)
                     .show()
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleAuthCallbackIntent(intent)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        val id = pendingGoogleAuthId ?: return
+        webView.postDelayed({
+            if (pendingGoogleAuthId == id && !isFinishing && !isDestroyed) {
+                pendingGoogleAuthId = null
+                dispatchGoogleCallback(JSONObject().put("id", id).put("cancelled", true))
+            }
+        }, 300L)
+    }
+
+    private fun handleAuthCallbackIntent(intent: Intent?) {
+        val result = AndroidNativeAuth.parseAuthCallbackUri(intent?.dataString) ?: return
+        val id = pendingGoogleAuthId ?: return
+        pendingGoogleAuthId = null
+        val payload = JSONObject().put("id", id)
+        when {
+            result.code != null -> payload.put("code", result.code)
+            result.error == "cancelled" || result.error?.endsWith("_cancelled") == true -> payload.put("cancelled", true)
+            else -> payload.put("error", result.error ?: "failed")
+        }
+        dispatchGoogleCallback(payload)
+    }
+
+    private fun dispatchGoogleCallback(payload: JSONObject) {
+        if (isFinishing || isDestroyed) return
+        webView.evaluateJavascript("window.__cmAndroidGoogleCallback && window.__cmAndroidGoogleCallback($payload);", null)
+    }
+
+    private fun dispatchPublicKeyCallback(payload: JSONObject) {
+        if (isFinishing || isDestroyed) return
+        webView.evaluateJavascript("window.__cmAndroidPublicKeyCallback && window.__cmAndroidPublicKeyCallback($payload);", null)
+    }
+
+    inner class AndroidBridge {
+        @JavascriptInterface
+        fun startGoogleSignIn(id: String, authUrl: String) {
+            webView.post {
+                if (isFinishing || isDestroyed || !AndroidNativeAuth.isApprovedOnlineOrigin(webView.url)) {
+                    dispatchGoogleCallback(JSONObject().put("id", id).put("error", "failed"))
+                    return@post
+                }
+                val validUrl = AndroidNativeAuth.parseGoogleAuthUrl(authUrl)
+                if (validUrl == null) {
+                    dispatchGoogleCallback(JSONObject().put("id", id).put("error", "failed"))
+                    return@post
+                }
+                pendingGoogleAuthId = id
+                val uri = Uri.parse(validUrl)
+                try {
+                    CustomTabsIntent.Builder().setShowTitle(true).build().launchUrl(this@MainActivity, uri)
+                } catch (_: ActivityNotFoundException) {
+                    try {
+                        startActivity(Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE))
+                    } catch (_: ActivityNotFoundException) {
+                        pendingGoogleAuthId = null
+                        dispatchGoogleCallback(JSONObject().put("id", id).put("error", "failed"))
+                    }
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun startCredentialCeremony(id: String, kind: String, optionsJson: String) {
+            webView.post {
+                if (isFinishing || isDestroyed || !AndroidNativeAuth.isApprovedOnlineOrigin(webView.url) || optionsJson.isBlank()) {
+                    dispatchPublicKeyCallback(JSONObject().put("id", id).put("error", "ceremony_failed"))
+                    return@post
+                }
+                if (kind == "login") {
+                    val req = GetCredentialRequest(listOf(GetPublicKeyCredentialOption(optionsJson)))
+                    credentialManager.getCredentialAsync(
+                        this@MainActivity,
+                        req,
+                        null,
+                        uiExecutor,
+                        object : CredentialManagerCallback<GetCredentialResponse, GetCredentialException> {
+                            override fun onResult(result: GetCredentialResponse) {
+                                val cred = result.credential
+                                if (cred is PublicKeyCredential) {
+                                    dispatchPublicKeyCallback(
+                                        JSONObject().put("id", id).put("payloadJson", cred.authenticationResponseJson)
+                                    )
+                                } else {
+                                    dispatchPublicKeyCallback(JSONObject().put("id", id).put("error", "ceremony_failed"))
+                                }
+                            }
+
+                            override fun onError(e: GetCredentialException) {
+                                val out = JSONObject().put("id", id)
+                                when (e) {
+                                    is GetCredentialCancellationException -> out.put("cancelled", true)
+                                    is GetCredentialUnsupportedException -> out.put("error", "ceremony_failed")
+                                    is NoCredentialException -> out.put("error", "ceremony_failed")
+                                    else -> out.put("error", "ceremony_failed")
+                                }
+                                dispatchPublicKeyCallback(out)
+                            }
+                        }
+                    )
+                } else {
+                    val req = CreatePublicKeyCredentialRequest(optionsJson)
+                    credentialManager.createCredentialAsync(
+                        this@MainActivity,
+                        req,
+                        null,
+                        uiExecutor,
+                        object : CredentialManagerCallback<CreateCredentialResponse, CreateCredentialException> {
+                            override fun onResult(result: CreateCredentialResponse) {
+                                if (result is CreatePublicKeyCredentialResponse) {
+                                    dispatchPublicKeyCallback(
+                                        JSONObject().put("id", id).put("payloadJson", result.registrationResponseJson)
+                                    )
+                                } else {
+                                    dispatchPublicKeyCallback(JSONObject().put("id", id).put("error", "ceremony_failed"))
+                                }
+                            }
+
+                            override fun onError(e: CreateCredentialException) {
+                                val out = JSONObject().put("id", id)
+                                when (e) {
+                                    is CreateCredentialCancellationException -> out.put("cancelled", true)
+                                    is CreateCredentialUnsupportedException -> out.put("error", "ceremony_failed")
+                                    else -> out.put("error", "ceremony_failed")
+                                }
+                                dispatchPublicKeyCallback(out)
+                            }
+                        }
+                    )
+                }
             }
         }
     }
